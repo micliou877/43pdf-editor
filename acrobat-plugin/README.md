@@ -3,7 +3,7 @@
 適用版本：**Adobe Acrobat Pro DC**（含 Windows 2019 Classic UI 與後續 Pro 版本，無需管理員權限、免 Adobe 簽章金鑰）。
 
 ## 一鍵安裝方式
-1. 雙擊執行 `安裝43PDF外掛.bat`（會自動將 `43pdf_acrobat.js` 複製到 `%APPDATA%\Adobe\Acrobat\DC\JavaScripts\`）。
+1. 雙擊執行 `安裝43PDF外掛.bat`（會自動將 `43pdf_acrobat.js` 複製到 `%APPDATA%\Adobe\Acrobat\Privileged\DC\JavaScripts\`）。
 2. **完全關閉並重新開啟 Adobe Acrobat Pro DC**。
 3. 兩處入口馬上可用：
    - 上方選單：**編輯 → 43PDF 工具**

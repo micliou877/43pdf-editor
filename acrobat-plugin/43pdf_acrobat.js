@@ -2113,7 +2113,7 @@ var P43 = (function () {
     for (var m = 0; m < menuItems.length; m++) {
       var mi = menuItems[m];
       if (mi.sep) {
-        app.addMenuItem({ cName: "-", cParent: MENU_ROOT, cExec: "" });
+        app.addMenuItem({ cName: "-", cParent: MENU_ROOT, cExec: " " });
       } else {
         app.addMenuItem({
           cName: mi.cName,
@@ -2124,7 +2124,9 @@ var P43 = (function () {
         });
       }
     }
-  } catch (e) {}
+  } catch (e) {
+    try { console.println("43PDF Menu Error: " + e); } catch (e2) {}
+  }
 
   
   var toolButtons = [
@@ -2145,8 +2147,11 @@ var P43 = (function () {
         cExec: toolButtons[t].cExec,
         cEnable: "event.rc = (event.target != null);"
       });
-    } catch (e) {}
+    } catch (e) {
+      try { console.println("43PDF ToolButton Error: " + e); } catch (e2) {}
+    }
   }
 
+  try { console.println("43PDF Plugin v" + PLUGIN_VER + " loaded."); } catch (e3) {}
   return api;
 })();

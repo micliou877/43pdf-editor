@@ -2,7 +2,8 @@
 chcp 65001 >nul
 setlocal
 set "SRC=%~dp043pdf_acrobat.js"
-set "DST_DIR=%APPDATA%\Adobe\Acrobat\DC\JavaScripts"
+set "DST_DIR=%APPDATA%\Adobe\Acrobat\Privileged\DC\JavaScripts"
+set "OLD_FILE=%APPDATA%\Adobe\Acrobat\DC\JavaScripts\43pdf_acrobat.js"
 
 if not exist "%SRC%" (
   echo [錯誤] 找不到 43pdf_acrobat.js，請確認與本安裝檔在同一個資料夾！
@@ -10,6 +11,7 @@ if not exist "%SRC%" (
   exit /b 1
 )
 
+if exist "%OLD_FILE%" del /F /Q "%OLD_FILE%" >nul 2>nul
 if not exist "%DST_DIR%" mkdir "%DST_DIR%"
 copy /Y "%SRC%" "%DST_DIR%\43pdf_acrobat.js" >nul
 if errorlevel 1 (
