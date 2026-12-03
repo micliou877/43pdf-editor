@@ -1,0 +1,268 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>43PDF 圖片裁切／加框／日期章小幫手（搭配 Acrobat 外掛）</title>
+<style>
+  :root {
+    --bg: #14161b;
+    --panel: #1e222b;
+    --border: #2e3442;
+    --text: #eef2f7;
+    --muted: #98a2b3;
+    --accent: #3b82f6;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; font-family: "Microsoft JhengHei", "Noto Sans TC", sans-serif;
+    background: var(--bg); color: var(--text); min-height: 100vh;
+    display: flex; flex-direction: column;
+  }
+  header {
+    background: var(--panel); border-bottom: 1px solid var(--border);
+    padding: 12px 18px; display: flex; flex-wrap: wrap; gap: 10px; align-items: center;
+  }
+  header h1 { margin: 0; font-size: 16px; font-weight: 700; margin-right: auto; }
+  button, select, input[type="date"], input[type="number"] {
+    background: #272c38; color: var(--text); border: 1px solid #3c4456;
+    border-radius: 6px; padding: 6px 10px; font-size: 13px; font-family: inherit;
+  }
+  button { cursor: pointer; }
+  button:hover { background: #323949; }
+  button.primary { background: var(--accent); border-color: var(--accent); font-weight: 600; }
+  button.primary:hover { filter: brightness(1.08); }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  .controls {
+    background: #191c24; border-bottom: 1px solid var(--border);
+    padding: 10px 18px; display: flex; flex-wrap: wrap; gap: 14px; align-items: center; font-size: 13px;
+  }
+  .controls label { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); }
+  .controls input[type="color"] { width: 28px; height: 26px; padding: 0; border: none; background: transparent; cursor: pointer; }
+  main {
+    flex: 1; display: flex; align-items: center; justify-content: center;
+    padding: 20px; overflow: auto;
+  }
+  .dropzone {
+    border: 2px dashed #3c4456; border-radius: 12px; padding: 48px 36px;
+    text-align: center; color: var(--muted); max-width: 520px; width: 100%;
+    transition: border-color .15s, background .15s;
+  }
+  .dropzone.drag { border-color: var(--accent); background: rgba(59,130,246,.08); }
+  .stage-wrap { position: relative; display: none; user-select: none; max-width: 100%; }
+  #imgEl { display: block; max-width: 88vw; max-height: 70vh; pointer-events: none; }
+  .crop-box {
+    position: absolute; border: 2px solid #3b82f6;
+    box-shadow: 0 0 0 9999px rgba(0,0,0,.55);
+    cursor: move;
+  }
+  .handle {
+    position: absolute; width: 12px; height: 12px; background: #fff;
+    border: 2px solid #3b82f6; border-radius: 2px;
+  }
+  .h-nw { left: -6px; top: -6px; cursor: nwse-resize; }
+  .h-ne { right: -6px; top: -6px; cursor: nesw-resize; }
+  .h-sw { left: -6px; bottom: -6px; cursor: nesw-resize; }
+  .h-se { right: -6px; bottom: -6px; cursor: nwse-resize; }
+  .info-bar {
+    text-align: center; padding: 8px 16px; font-size: 12px; color: var(--muted);
+    background: var(--panel); border-top: 1px solid var(--border);
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>✂️ 43PDF 圖片裁切／加框／相機日期章小幫手（搭配 Acrobat 外掛）</h1>
+  <button id="btnPick">📂 選擇圖片</button>
+  <button id="btnReset" disabled>↺ 重設裁切框</button>
+  <button id="btnExport" class="primary" disabled>⬇️ 匯出裁切後 PNG（供 Acrobat 匯入）</button>
+  <input type="file" id="fileInput" accept="image/*" hidden>
+</header>
+
+<div class="controls">
+  <label><input type="checkbox" id="chkBorder"> 燒入圖片外框</label>
+  <label>框色 <input type="color" id="borderColor" value="#000000"></label>
+  <label>粗細(px) <input type="number" id="borderWidth" min="1" max="30" value="4" style="width:58px;"></label>
+  <span style="color:#3c4456;">|</span>
+  <label><input type="checkbox" id="chkDate"> 燒入左下角相機日期章</label>
+  <label>日期 <input type="date" id="dateVal"></label>
+  <label>格式
+    <select id="dateFmt">
+      <option value="ad_slash" selected>西元 YYYY/MM/DD</option>
+      <option value="roc_slash">民國 YYY/MM/DD</option>
+      <option value="roc_dot">民國 YYY.MM.DD</option>
+    </select>
+  </label>
+</div>
+
+<main>
+  <div class="dropzone" id="dropzone">
+    <p style="font-size:16px;color:#fff;margin-top:0;">拖放照片到這裡、點上方「選擇圖片」、或直接按 <b>Ctrl + V</b> 貼上截圖</p>
+    <p style="font-size:13px;line-height:1.7;">
+      裁切完成並匯出 PNG 後，回到 Adobe Acrobat Pro DC 點「43PDF 工具 → 匯入圖片」即可直接放上 PDF！<br>
+      所有處理 100% 在本機離線完成，圖片不會上傳任何網路伺服器。
+    </p>
+  </div>
+  <div class="stage-wrap" id="stageWrap">
+    <img id="imgEl" alt="preview">
+    <div class="crop-box" id="cropBox">
+      <div class="handle h-nw" data-dir="nw"></div>
+      <div class="handle h-ne" data-dir="ne"></div>
+      <div class="handle h-sw" data-dir="sw"></div>
+      <div class="handle h-se" data-dir="se"></div>
+    </div>
+  </div>
+</main>
+
+<div class="info-bar" id="infoBar">尚未載入圖片（支援 JPG / PNG / WebP / Ctrl+V 剪貼簿截圖）</div>
+
+<script>
+const fileInput = document.getElementById("fileInput");
+const dropzone = document.getElementById("dropzone");
+const stageWrap = document.getElementById("stageWrap");
+const imgEl = document.getElementById("imgEl");
+const cropBox = document.getElementById("cropBox");
+const infoBar = document.getElementById("infoBar");
+const btnReset = document.getElementById("btnReset");
+const btnExport = document.getElementById("btnExport");
+const dateVal = document.getElementById("dateVal");
+const dNow = new Date();
+dateVal.value = `${dNow.getFullYear()}-${String(dNow.getMonth()+1).padStart(2,"0")}-${String(dNow.getDate()).padStart(2,"0")}`;
+
+let srcName = "cropped_image";
+let box = { x: 0, y: 0, w: 0, h: 0 };
+let dragState = null;
+
+document.getElementById("btnPick").onclick = () => fileInput.click();
+fileInput.onchange = (e) => { if (e.target.files[0]) loadFile(e.target.files[0]); fileInput.value = ""; };
+
+document.addEventListener("dragover", (e) => { e.preventDefault(); dropzone.classList.add("drag"); });
+document.addEventListener("dragleave", () => dropzone.classList.remove("drag"));
+document.addEventListener("drop", (e) => {
+  e.preventDefault(); dropzone.classList.remove("drag");
+  const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+  if (f && f.type.startsWith("image/")) loadFile(f);
+});
+document.addEventListener("paste", (e) => {
+  const items = (e.clipboardData && e.clipboardData.items) || [];
+  for (const it of items) {
+    if (it.type && it.type.startsWith("image/")) {
+      const blob = it.getAsFile();
+      if (blob) { srcName = "clipboard_crop"; loadFile(blob); }
+      break;
+    }
+  }
+});
+
+function loadFile(file) {
+  if (file.name) srcName = file.name.replace(/\.[^.]+$/, "");
+  const reader = new FileReader();
+  reader.onload = () => {
+    imgEl.onload = () => {
+      dropzone.style.display = "none";
+      stageWrap.style.display = "inline-block";
+      btnReset.disabled = false;
+      btnExport.disabled = false;
+      resetBox();
+    };
+    imgEl.src = reader.result;
+  };
+  reader.readAsDataURL(file);
+}
+
+function resetBox() {
+  const w = imgEl.clientWidth, h = imgEl.clientHeight;
+  box = { x: 0, y: 0, w, h };
+  syncBox();
+}
+
+function syncBox() {
+  cropBox.style.left = box.x + "px";
+  cropBox.style.top = box.y + "px";
+  cropBox.style.width = box.w + "px";
+  cropBox.style.height = box.h + "px";
+  const sx = imgEl.naturalWidth / Math.max(1, imgEl.clientWidth);
+  const sy = imgEl.naturalHeight / Math.max(1, imgEl.clientHeight);
+  infoBar.textContent = `原圖：${imgEl.naturalWidth} × ${imgEl.naturalHeight} px ｜ 裁切輸出：${Math.round(box.w * sx)} × ${Math.round(box.h * sy)} px`;
+}
+
+btnReset.onclick = resetBox;
+
+cropBox.addEventListener("pointerdown", (e) => {
+  e.preventDefault();
+  const dir = e.target.dataset.dir || "move";
+  dragState = { dir, startX: e.clientX, startY: e.clientY, orig: { ...box } };
+  cropBox.setPointerCapture(e.pointerId);
+});
+
+cropBox.addEventListener("pointermove", (e) => {
+  if (!dragState) return;
+  const dx = e.clientX - dragState.startX;
+  const dy = e.clientY - dragState.startY;
+  const maxW = imgEl.clientWidth, maxH = imgEl.clientHeight;
+  const o = dragState.orig;
+  const minSz = 24;
+  if (dragState.dir === "move") {
+    box.x = Math.max(0, Math.min(maxW - o.w, o.x + dx));
+    box.y = Math.max(0, Math.min(maxH - o.h, o.y + dy));
+  } else {
+    let x0 = o.x, y0 = o.y, x1 = o.x + o.w, y1 = o.y + o.h;
+    if (dragState.dir.includes("w")) x0 = Math.max(0, Math.min(x1 - minSz, o.x + dx));
+    if (dragState.dir.includes("e")) x1 = Math.min(maxW, Math.max(x0 + minSz, o.x + o.w + dx));
+    if (dragState.dir.includes("n")) y0 = Math.max(0, Math.min(y1 - minSz, o.y + dy));
+    if (dragState.dir.includes("s")) y1 = Math.min(maxH, Math.max(y0 + minSz, o.y + o.h + dy));
+    box = { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+  }
+  syncBox();
+});
+
+cropBox.addEventListener("pointerup", () => { dragState = null; });
+window.addEventListener("resize", () => { if (imgEl.src && stageWrap.style.display !== "none") resetBox(); });
+
+btnExport.onclick = () => {
+  const sx = imgEl.naturalWidth / Math.max(1, imgEl.clientWidth);
+  const sy = imgEl.naturalHeight / Math.max(1, imgEl.clientHeight);
+  const cx = Math.round(box.x * sx), cy = Math.round(box.y * sy);
+  const cw = Math.max(1, Math.round(box.w * sx)), ch = Math.max(1, Math.round(box.h * sy));
+  const canvas = document.createElement("canvas");
+  canvas.width = cw;
+  canvas.height = ch;
+  const ctx = canvas.getContext("2d");
+  ctx.drawImage(imgEl, cx, cy, cw, ch, 0, 0, cw, ch);
+
+  if (document.getElementById("chkDate").checked && dateVal.value) {
+    const [yStr, mStr, dStr] = dateVal.value.split("-");
+    const fmt = document.getElementById("dateFmt").value;
+    const roc = Number(yStr) - 1911;
+    const label = fmt === "roc_slash" ? `${roc}/${mStr}/${dStr}` : fmt === "roc_dot" ? `${roc}.${mStr}.${dStr}` : `${yStr}/${mStr}/${dStr}`;
+    const fontPx = Math.max(14, Math.min(72, Math.round(ch * 0.048)));
+    const pad = Math.round(fontPx * 0.6);
+    ctx.save();
+    ctx.font = `700 ${fontPx}px "Consolas","DejaVu Sans Mono",monospace`;
+    ctx.textAlign = "left";
+    ctx.textBaseline = "bottom";
+    ctx.lineWidth = Math.max(2, fontPx * 0.14);
+    ctx.strokeStyle = "rgba(0,0,0,0.65)";
+    ctx.strokeText(label, pad, ch - pad);
+    ctx.fillStyle = "#ffae00";
+    ctx.fillText(label, pad, ch - pad);
+    ctx.restore();
+  }
+
+  if (document.getElementById("chkBorder").checked) {
+    const bw = Math.max(1, Number(document.getElementById("borderWidth").value) || 4);
+    ctx.save();
+    ctx.strokeStyle = document.getElementById("borderColor").value || "#000000";
+    ctx.lineWidth = bw;
+    ctx.strokeRect(bw / 2, bw / 2, cw - bw, ch - bw);
+    ctx.restore();
+  }
+
+  const a = document.createElement("a");
+  a.download = `${srcName}_crop.png`;
+  a.href = canvas.toDataURL("image/png");
+  a.click();
+};
+</script>
+</body>
+</html>
