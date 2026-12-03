@@ -10,6 +10,18 @@ const { PDFDocument, degrees } = PDFLib;
 
 const CSS_SCALE = 1.0;      // 100% 縮放時，1 PDF point = 1 CSS px
 const BACKING_DPR = 1.5;    // 畫面用的實際像素密度（清晰度）
+const MAX_BASE_CANVAS_DIM = 3000;    // 單頁底圖長邊像素上限，高倍縮放仍清晰但不爆 GPU 記憶體
+const MAX_OVERLAY_CANVAS_DIM = 3200; // 含暫放區之標註畫布長邊上限，避免高倍縮放時單頁吃掉上百 MB
+
+function getBaseDpr(w, h) {
+  return Math.min(BACKING_DPR, MAX_BASE_CANVAS_DIM / Math.max(1, w, h));
+}
+function getOverlayDpr(ow, oh) {
+  return Math.min(BACKING_DPR, MAX_OVERLAY_CANVAS_DIM / Math.max(1, ow, oh));
+}
+function getOverlayScale(entry) {
+  return (entry._overlayDpr || BACKING_DPR) * (entry._renderedZoom || state.zoom);
+}
 // 頁面四周多留一圈「暫放區」，可以把物件拖出頁面範圍外暫時擺放（例如表格內容被頁面
 // 邊緣裁掉時，先把備註文字放在旁邊）；這塊區域只存在於畫面上，匯出 PDF 時不會印出來。
 // 這個數值不能無限加大：每頁外面包了一層 page-row，寬高故意算進暫放區的寬度／高度
@@ -260,7 +272,13 @@ if ("launchQueue" in window) {
 }
 
 function clearAll() {
-  state.pages.forEach((p) => clearTimeout(p._thumbTimer));
+  state.pages.forEach((p) => {
+    clearTimeout(p._thumbTimer);
+    if (p._pdfRenderTask) { try { p._pdfRenderTask.cancel(); } catch (e) {} }
+  });
+  lazyZoomToken++;
+  clearTimeout(zoomDebounceTimer);
+  clearTimeout(visiblePagesTimer);
   state.sources = [];
   state.pages = [];
   state.pageNumberConfig = null;
@@ -298,9 +316,13 @@ async function appendFile(file, isFirst) {
           history: [],
         };
         state.pages.push(entry);
-        await buildPageDOM(entry);
-        buildThumb(entry);
+        await buildPageDOM(entry, { lazy: true });
+        buildThumb(entry, { lazy: true });
       }
+      renumber();
+      if (isFirst) centerViewerHorizontally();
+      await ensureVisiblePagesRendered();
+      scheduleVisibleThumbsRender();
     }
     setControlsEnabled(true);
     scheduleAutosave();
@@ -349,7 +371,7 @@ function nativeViewport(entry, zoom) {
   });
 }
 
-async function buildPageDOM(entry) {
+async function buildPageDOM(entry, opts) {
   ensureCropDefaults(entry);
   const row = document.createElement("div");
   row.className = "page-row";
@@ -392,49 +414,92 @@ async function buildPageDOM(entry) {
   entry.textLayerEl = textLayer;
   entry.labelEl = label;
   entry.sizeTipEl = sizeTip;
+  entry._rendered = false;
+  entry._renderedZoom = null;
+  entry._textLayerZoom = null;
 
   attachPageSizeTip(entry);
   attachPageInteractions(entry);
   overlayCanvas.style.pointerEvents = state.tool === "edittext" ? "none" : "auto";
+  if (opts && opts.lazy) {
+    preLayoutPageForZoom(entry, state.zoom);
+    return;
+  }
   await renderPage(entry, state.zoom);
   layoutPage(entry);
   renumber();
 }
 
 async function renderPage(entry, zoom, opts) {
+  if (!entry || !entry.baseCanvasEl) return;
+  if (entry._pdfRenderTask) {
+    try { entry._pdfRenderTask.cancel(); } catch (e) {}
+    entry._pdfRenderTask = null;
+  }
+  const seq = (entry._pageRenderSeq = (entry._pageRenderSeq || 0) + 1);
   const viewport = nativeViewport(entry, zoom);
-  const w = Math.round(entry.cropW * zoom * CSS_SCALE);
-  const h = Math.round(entry.cropH * zoom * CSS_SCALE);
+  const w = Math.max(1, Math.round(entry.cropW * zoom * CSS_SCALE));
+  const h = Math.max(1, Math.round(entry.cropH * zoom * CSS_SCALE));
+  const baseDpr = getBaseDpr(w, h);
 
   const base = entry.baseCanvasEl;
-  base.width = Math.round(w * BACKING_DPR);
-  base.height = Math.round(h * BACKING_DPR);
+  base.width = Math.max(1, Math.round(w * baseDpr));
+  base.height = Math.max(1, Math.round(h * baseDpr));
   base.style.width = w + "px";
   base.style.height = h + "px";
   const ctx = base.getContext("2d");
-  ctx.setTransform(BACKING_DPR, 0, 0, BACKING_DPR, 0, 0);
-  await entry.pdfjsPage.render({ canvasContext: ctx, viewport }).promise;
+  ctx.setTransform(baseDpr, 0, 0, baseDpr, 0, 0);
+  const task = entry.pdfjsPage.render({ canvasContext: ctx, viewport });
+  entry._pdfRenderTask = task;
+  try {
+    await task.promise;
+  } catch (err) {
+    if (err && err.name === "RenderingCancelledException") return;
+    throw err;
+  } finally {
+    if (entry._pdfRenderTask === task) entry._pdfRenderTask = null;
+  }
+  if (entry._pageRenderSeq !== seq) return;
 
-  // overlay-canvas 比頁面本身上下左右各多留一塊暫放區，用來放暫時拖出頁面外的物件，
-  // 畫面上看起來就是頁面四周多了一截空白。
+  // overlay-canvas 比頁面本身上下左右各多留一塊暫放區，高倍縮放時透過 getOverlayDpr 限制像素上限避免爆記憶體
   const marginPx = Math.round(PASTEBOARD_MARGIN * zoom * CSS_SCALE);
-  // （注意：這裡故意不呼叫 pasteboardMarginPx()，overlay-canvas 本身的暫放區寬高不受並排模式影響，
-  // 只有 page-row 版面保留的寬高在並排模式下會變成 0，見 layoutPage()）
   const overlay = entry.overlayCanvasEl;
   const ow = w + marginPx * 2, oh = h + marginPx * 2;
-  overlay.width = Math.round(ow * BACKING_DPR);
-  overlay.height = Math.round(oh * BACKING_DPR);
+  const overlayDpr = getOverlayDpr(ow, oh);
+  overlay.width = Math.max(1, Math.round(ow * overlayDpr));
+  overlay.height = Math.max(1, Math.round(oh * overlayDpr));
   overlay.style.width = ow + "px";
   overlay.style.height = oh + "px";
   overlay.style.left = -marginPx + "px";
   overlay.style.top = -marginPx + "px";
+  entry._overlayDpr = overlayDpr;
 
   entry.innerEl.style.width = w + "px";
   entry.innerEl.style.height = h + "px";
-
-  await renderTextLayer(entry, viewport, w, h);
   entry._renderedZoom = zoom;
+  entry._rendered = true;
+
+  // 文字層只在「編輯文字」模式才需要，平時先清空延後建立，可大幅加速開檔與縮放
+  entry.textLayerEl.innerHTML = "";
+  entry.textLayerEl.style.width = w + "px";
+  entry.textLayerEl.style.height = h + "px";
+  entry._textLayerZoom = null;
+  if (state.tool === "edittext") {
+    await renderTextLayer(entry, viewport, w, h);
+    entry._textLayerZoom = zoom;
+  }
   redraw(entry, opts);
+}
+
+async function ensureTextLayerRendered(entry) {
+  if (!entry || !entry.textLayerEl || state.tool !== "edittext") return;
+  if (entry._textLayerZoom === state.zoom) return;
+  const zoom = state.zoom;
+  const viewport = nativeViewport(entry, zoom);
+  const w = Math.max(1, Math.round(entry.cropW * zoom * CSS_SCALE));
+  const h = Math.max(1, Math.round(entry.cropH * zoom * CSS_SCALE));
+  entry._textLayerZoom = zoom;
+  await renderTextLayer(entry, viewport, w, h);
 }
 
 async function renderTextLayer(entry, viewport, w, h) {
@@ -574,7 +639,7 @@ function attachPageSizeTip(entry) {
 
 /* ---------------- 縮圖 ---------------- */
 
-function buildThumb(entry) {
+function buildThumb(entry, opts) {
   const item = document.createElement("div");
   item.className = "thumb-item";
   item.draggable = !thumbBoxSelectMode;
@@ -584,6 +649,10 @@ function buildThumb(entry) {
   check.className = "thumb-check";
 
   const canvas = document.createElement("canvas");
+  ensureCropDefaults(entry);
+  const rot = getPageRotation(entry);
+  const rotated = rot === 90 || rot === 270;
+  canvas.style.aspectRatio = `${Math.max(1, rotated ? entry.cropH : entry.cropW)} / ${Math.max(1, rotated ? entry.cropW : entry.cropH)}`;
   const rotWrap = document.createElement("div");
   rotWrap.className = "thumb-rot";
   const btnL = document.createElement("button");
@@ -615,7 +684,11 @@ function buildThumb(entry) {
   entry.thumbNumEl = num;
   if (state.pages.indexOf(entry) === state.currentPageIndex) highlightCurrent(entry);
 
-  renderThumb(entry);
+  if (opts && opts.lazy) {
+    entry._thumbDirty = true;
+  } else {
+    renderThumb(entry);
+  }
 
   item.addEventListener("click", (e) => {
     if (suppressThumbClickOnce) {
@@ -761,12 +834,51 @@ function setThumbDragOver(itemEl, entry, side, placeAfter, isCopy) {
   thumbDragTarget = { itemEl, entry, placeAfter, isCopy };
 }
 
-const THUMB_TARGET_W = 520;
-const THUMB_MAX_H = 1040;
+const THUMB_TARGET_W = 400;
+const THUMB_MAX_H = 800;
 
-// 編輯物件（拖曳／繪圖／輸入）會頻繁呼叫 redraw()，這裡做短時間節流，避免每次滑鼠移動都重繪縮圖
+function isThumbVisible(entry) {
+  if (!entry || !entry.thumbItemEl) return false;
+  const lr = thumbList.getBoundingClientRect();
+  if (lr.width === 0 || lr.height === 0) return false;
+  const r = entry.thumbItemEl.getBoundingClientRect();
+  return r.bottom >= lr.top - 240 && r.top <= lr.bottom + 240;
+}
+
+let thumbQueueRunning = false;
+let thumbQueuePending = false;
+function scheduleVisibleThumbsRender() {
+  thumbQueuePending = true;
+  if (thumbQueueRunning) return;
+  thumbQueueRunning = true;
+  const step = async () => {
+    while (thumbQueuePending) {
+      thumbQueuePending = false;
+      const next = state.pages.find((p) => p._thumbDirty && isThumbVisible(p));
+      if (!next) break;
+      await renderThumb(next);
+      thumbQueuePending = true;
+      await new Promise((r) => requestAnimationFrame(r));
+    }
+    thumbQueueRunning = false;
+  };
+  requestAnimationFrame(step);
+}
+
+let thumbScrollRaf = 0;
+thumbList.addEventListener("scroll", () => {
+  if (thumbScrollRaf) return;
+  thumbScrollRaf = requestAnimationFrame(() => {
+    thumbScrollRaf = 0;
+    scheduleVisibleThumbsRender();
+  });
+}, { passive: true });
+
+// 編輯物件（拖曳／繪圖／輸入）會頻繁呼叫 redraw()，這裡做短時間節流；若該縮圖目前不在側欄可視範圍內則只標記 dirty，捲到時再補畫
 function scheduleThumbRender(entry) {
   if (!entry || !entry.thumbCanvasEl) return;
+  entry._thumbDirty = true;
+  if (!isThumbVisible(entry)) return;
   clearTimeout(entry._thumbTimer);
   entry._thumbTimer = setTimeout(() => {
     entry._thumbTimer = null;
@@ -780,6 +892,7 @@ async function renderThumb(entry) {
   if (!entry || !entry.thumbCanvasEl) return;
   clearTimeout(entry._thumbTimer);
   entry._thumbTimer = null;
+  entry._thumbDirty = false;
   const seq = (entry._thumbRenderSeq = (entry._thumbRenderSeq || 0) + 1);
 
   ensureCropDefaults(entry);
@@ -789,6 +902,7 @@ async function renderThumb(entry) {
   const ch = Math.max(1, entry.cropH);
   const dispW = rotated ? ch : cw;
   const dispH = rotated ? cw : ch;
+  entry.thumbCanvasEl.style.aspectRatio = `${dispW} / ${dispH}`;
   const scale = Math.min(THUMB_TARGET_W / dispW, THUMB_MAX_H / dispH);
 
   const unrotW = Math.max(1, Math.round(cw * scale));
@@ -890,14 +1004,19 @@ function reflowDomOrder() {
 
 /* 插入一組已建好 DOM 的頁面到指定位置（複製頁面／插入空白頁／拖曳檔案插入都共用） */
 async function insertEntries(entries, index) {
+  const useLazy = entries.length > 3;
   for (const entry of entries) {
-    await buildPageDOM(entry);
-    buildThumb(entry);
+    await buildPageDOM(entry, { lazy: useLazy });
+    buildThumb(entry, { lazy: useLazy });
   }
   state.pages.splice(index, 0, ...entries);
   reflowDomOrder();
   renumber();
   setControlsEnabled(true);
+  if (useLazy) {
+    await ensureVisiblePagesRendered();
+    scheduleVisibleThumbsRender();
+  }
   scheduleAutosave();
 }
 
@@ -975,9 +1094,12 @@ async function appendBlankPages(wPt, hPt, count) {
         baseRotation: 0, userDelta: 0, objects: [], watermark: null, history: [],
       };
       state.pages.push(entry);
-      await buildPageDOM(entry);
-      buildThumb(entry);
+      await buildPageDOM(entry, { lazy: true });
+      buildThumb(entry, { lazy: true });
     }
+    renumber();
+    await ensureVisiblePagesRendered();
+    scheduleVisibleThumbsRender();
     setControlsEnabled(true);
     scheduleAutosave();
     toast(`已新增 ${count} 張空白頁面`);
@@ -1353,7 +1475,14 @@ function rotatePage(entry, delta) {
   pushHistory(entry);
   entry.userDelta = (((entry.userDelta + delta) % 360) + 360) % 360;
   layoutPage(entry);
-  renderThumb(entry);
+  if (entry.thumbCanvasEl) {
+    ensureCropDefaults(entry);
+    const rot = getPageRotation(entry);
+    const rotated = rot === 90 || rot === 270;
+    entry.thumbCanvasEl.style.aspectRatio = `${Math.max(1, rotated ? entry.cropH : entry.cropW)} / ${Math.max(1, rotated ? entry.cropW : entry.cropH)}`;
+  }
+  if (isThumbVisible(entry)) renderThumb(entry);
+  else entry._thumbDirty = true;
   scheduleAutosave();
 }
 
@@ -1418,19 +1547,19 @@ $("#btnExtract").addEventListener("click", () => {
   openExportModal(selected, "取出頁面.pdf");
 });
 
-/* ---------------- 縮放（大檔採可視區域優先＋背景懶載入重繪） ---------------- */
+/* ---------------- 縮放（即時 CSS 預覽＋140ms 防抖＋僅重繪可視區域） ---------------- */
 
 $("#btnZoomIn").addEventListener("click", () => changeZoom(0.15));
 $("#btnZoomOut").addEventListener("click", () => changeZoom(-0.15));
-$("#zoomLabel").addEventListener("click", () => { if (state.pages.length) setZoom(1.0); });
+$("#zoomLabel").addEventListener("click", () => { if (state.pages.length) setZoom(1.0, { immediate: true }); });
 $("#btnFitWidth").addEventListener("click", () => fitCurrentPageWidth());
 $("#btnFitPage").addEventListener("click", () => fitCurrentPageToViewer());
 
-// 先把還沒重繪完的頁面外框依新縮放比例立即調整，讓捲動位置與頁面尺寸在縮放瞬間就準確，
-// 避免還沒捲到的幾十頁全部卡在同步 renderPage。
+// 先把頁面外框依新縮放比例立即調整，讓縮放瞬間 60fps 順滑變大縮小、捲動錨點精準不跳動，
+// 等停手後再由防抖排程只針對目前可視區域補畫清晰 Canvas。
 function preLayoutPageForZoom(entry, zoom) {
-  const w = Math.round(entry.cropW * zoom * CSS_SCALE);
-  const h = Math.round(entry.cropH * zoom * CSS_SCALE);
+  const w = Math.max(1, Math.round(entry.cropW * zoom * CSS_SCALE));
+  const h = Math.max(1, Math.round(entry.cropH * zoom * CSS_SCALE));
   entry.baseCanvasEl.style.width = w + "px";
   entry.baseCanvasEl.style.height = h + "px";
   const marginPx = Math.round(PASTEBOARD_MARGIN * zoom * CSS_SCALE);
@@ -1467,41 +1596,51 @@ function getVisiblePageIndices(buffer) {
 }
 
 let lazyZoomToken = 0;
-let lazyZoomTimer = null;
-function scheduleLazyZoomCatchup(token, targetZoom) {
-  clearTimeout(lazyZoomTimer);
-  const runNext = async () => {
-    if (token !== lazyZoomToken || state.zoom !== targetZoom) return;
-    // 優先補畫目前可視範圍內還沒跟上最新縮放的頁面，再依序補畫其餘頁面
-    const vis = getVisiblePageIndices(1);
-    let nextEntry = null;
-    for (const idx of vis) {
-      const p = state.pages[idx];
-      if (p && p._renderedZoom !== targetZoom) { nextEntry = p; break; }
+let zoomDebounceTimer = null;
+let visiblePagesTimer = null;
+let visibleRenderRunning = false;
+let visibleRenderRequested = false;
+
+async function ensureVisiblePagesRendered() {
+  visibleRenderRequested = true;
+  if (visibleRenderRunning) return;
+  visibleRenderRunning = true;
+  try {
+    while (visibleRenderRequested) {
+      visibleRenderRequested = false;
+      const targetZoom = state.zoom;
+      const token = lazyZoomToken;
+      const visIndices = getVisiblePageIndices(1);
+      for (const idx of visIndices) {
+        if (token !== lazyZoomToken || state.zoom !== targetZoom) break;
+        const entry = state.pages[idx];
+        if (!entry) continue;
+        if (!entry._rendered || entry._renderedZoom !== targetZoom) {
+          await renderPage(entry, targetZoom, { skipThumb: true });
+          layoutPage(entry);
+          // 首次畫出頁面底圖後，如果這頁縮圖還沒畫過就順手更新（免再跑一次 PDF.js）
+          if (entry._thumbDirty && isThumbVisible(entry)) scheduleVisibleThumbsRender();
+        } else if (state.tool === "edittext" && entry._textLayerZoom !== targetZoom) {
+          await ensureTextLayerRendered(entry);
+        }
+      }
     }
-    if (!nextEntry) {
-      nextEntry = state.pages.find((p) => p._renderedZoom !== targetZoom);
-    }
-    if (!nextEntry) return;
-    await renderPage(nextEntry, targetZoom, { skipThumb: true });
-    layoutPage(nextEntry);
-    if (token === lazyZoomToken && state.zoom === targetZoom) {
-      lazyZoomTimer = setTimeout(runNext, 16);
-    }
-  };
-  lazyZoomTimer = setTimeout(runNext, 40);
+  } finally {
+    visibleRenderRunning = false;
+  }
 }
 
-let zoomRunning = false;
-let zoomQueued = null;
-async function setZoom(next, opts) {
+function scheduleVisiblePagesRender(delay) {
+  clearTimeout(visiblePagesTimer);
+  visiblePagesTimer = setTimeout(() => {
+    visiblePagesTimer = null;
+    ensureVisiblePagesRendered();
+  }, delay == null ? 24 : delay);
+}
+
+function setZoom(next, opts) {
   next = Math.min(3, Math.max(0.3, Math.round(next * 100) / 100));
-  if (next === state.zoom) return;
-  if (zoomRunning) {
-    zoomQueued = { next, opts };
-    return;
-  }
-  zoomRunning = true;
+  if (next === state.zoom) return Promise.resolve();
   const oldZoom = state.zoom;
   let anchorScrollLeftBefore, anchorScrollTopBefore, anchorScreenX, anchorScreenY;
   if (opts && opts.anchor) {
@@ -1514,39 +1653,36 @@ async function setZoom(next, opts) {
   state.zoom = next;
   updateZoomLabel();
   const token = ++lazyZoomToken;
-  clearTimeout(lazyZoomTimer);
-  try {
-    // 1. 先同步更新全部頁面的顯示尺寸，讓捲動位置立即校正
-    state.pages.forEach((entry) => preLayoutPageForZoom(entry, state.zoom));
-    if (opts && opts.anchor) {
-      const r = next / oldZoom;
-      viewerScroll.scrollLeft += (anchorScrollLeftBefore + anchorScreenX) * (r - 1);
-      viewerScroll.scrollTop += (anchorScrollTopBefore + anchorScreenY) * (r - 1);
-    } else if (!opts || opts.recenter !== false) {
-      centerViewerHorizontally();
-      if (state.viewMode === "single") centerViewerVertically();
+  clearTimeout(zoomDebounceTimer);
+  clearTimeout(visiblePagesTimer);
+  // 取消任何仍在進行中的舊倍率 PDF.js 繪製任務，避免連續縮放互相排隊卡住
+  state.pages.forEach((p) => {
+    if (p._pdfRenderTask) {
+      try { p._pdfRenderTask.cancel(); } catch (e) {}
+      p._pdfRenderTask = null;
     }
-    // 2. 優先重繪目前看得到的頁面（頁數少時一次畫完；頁數多時其餘頁交給背景逐頁補畫）
-    const priorityIndices = state.pages.length <= 6
-      ? state.pages.map((_, i) => i)
-      : getVisiblePageIndices(1);
-    for (const idx of priorityIndices) {
-      const entry = state.pages[idx];
-      if (!entry || token !== lazyZoomToken) break;
-      await renderPage(entry, state.zoom, { skipThumb: true });
-      layoutPage(entry);
-    }
-    if (token === lazyZoomToken && state.pages.some((p) => p._renderedZoom !== state.zoom)) {
-      scheduleLazyZoomCatchup(token, state.zoom);
-    }
-  } finally {
-    zoomRunning = false;
-    if (zoomQueued) {
-      const q = zoomQueued;
-      zoomQueued = null;
-      setZoom(q.next, q.opts);
-    }
+  });
+  // 1. 立即同步更新所有頁面的 CSS 顯示尺寸與捲動錨點（0ms 延遲、無卡頓）
+  state.pages.forEach((entry) => preLayoutPageForZoom(entry, state.zoom));
+  if (opts && opts.anchor) {
+    const r = next / oldZoom;
+    viewerScroll.scrollLeft = anchorScrollLeftBefore + (anchorScrollLeftBefore + anchorScreenX) * (r - 1);
+    viewerScroll.scrollTop = anchorScrollTopBefore + (anchorScrollTopBefore + anchorScreenY) * (r - 1);
+  } else if (!opts || opts.recenter !== false) {
+    centerViewerHorizontally();
+    if (state.viewMode === "single") centerViewerVertically();
   }
+  // 2. 防抖後只重繪目前可視區域（＋上下各 1 頁緩衝），其餘頁面等捲到時才畫
+  const delay = opts && opts.immediate ? 0 : 140;
+  return new Promise((resolve) => {
+    zoomDebounceTimer = setTimeout(async () => {
+      zoomDebounceTimer = null;
+      if (token === lazyZoomToken) {
+        await ensureVisiblePagesRendered();
+      }
+      resolve();
+    }, delay);
+  });
 }
 async function changeZoom(delta, opts) {
   await setZoom(state.zoom + delta, opts);
@@ -1578,7 +1714,7 @@ function computeFitZoom(entry) {
 async function fitCurrentPageToViewer() {
   const entry = state.pages[state.currentPageIndex] || pickActivePage();
   if (!entry) return;
-  await setZoom(computeFitZoom(entry));
+  await setZoom(computeFitZoom(entry), { immediate: true });
 }
 async function fitCurrentPageWidth() {
   const entry = state.pages[state.currentPageIndex] || pickActivePage();
@@ -1588,7 +1724,7 @@ async function fitCurrentPageWidth() {
   const nativeW = (rotated ? entry.cropH : entry.cropW) * CSS_SCALE;
   const avail = viewerAvailableSize();
   const fit = Math.min(3, Math.max(0.3, Math.round(((avail.w - 16) / nativeW) * 100) / 100));
-  await setZoom(fit);
+  await setZoom(fit, { immediate: true });
 }
 
 // 按住 Ctrl 滾滾輪可以縮放（觸控板兩指縮放手勢瀏覽器也會視為 ctrlKey+wheel，一併支援）。
@@ -1751,9 +1887,7 @@ function applyViewMode() {
   if (state.viewMode === "single") centerViewerVertically();
   if (state.pages[state.currentPageIndex]) highlightCurrent(state.pages[state.currentPageIndex]);
   updateViewNav();
-  if (state.pages.some((p) => p._renderedZoom !== state.zoom)) {
-    scheduleLazyZoomCatchup(lazyZoomToken, state.zoom);
-  }
+  scheduleVisiblePagesRender(0);
 }
 
 function goToPage(idx) {
@@ -1765,6 +1899,7 @@ function goToPage(idx) {
     if (entry && entry.outerEl) entry.outerEl.scrollIntoView({ behavior: "smooth", block: "center" });
     highlightCurrent(entry);
     updateViewNav();
+    scheduleVisiblePagesRender(0);
     return true;
   }
   applyViewMode();
@@ -1823,9 +1958,7 @@ viewerScroll.addEventListener("scroll", () => {
         updateViewNav();
       }
     }
-    if (state.pages.some((p) => p._renderedZoom !== state.zoom)) {
-      scheduleLazyZoomCatchup(lazyZoomToken, state.zoom);
-    }
+    scheduleVisiblePagesRender(30);
   });
 }, { passive: true });
 
@@ -1867,18 +2000,18 @@ function setTool(tool) {
     state.pages.forEach((p) => clearCropPreview(p));
   }
   state.tool = tool;
-  if (tool !== "pan" && state.selected) {
+  const prevSelEntry = tool !== "pan" && state.selected ? state.selected.entry : null;
+  if (prevSelEntry) {
     setSelected(null);
   }
   document.querySelectorAll(".tool-btn:not(.view-btn)").forEach((b) => b.classList.toggle("active", b.dataset.tool === tool));
   state.pages.forEach((p) => {
     p.textLayerEl.classList.toggle("edit-mode", tool === "edittext");
     p.overlayCanvasEl.style.pointerEvents = tool === "edittext" ? "none" : "auto";
-    // 一律 touch-action:none：頁面的捲動／縮放固定交給兩指手勢處理（見上面「手機雙指
-    // 縮放／雙指拖曳瀏覽」），單指不管哪個工具都不觸發瀏覽器原生的單指捲動。
     p.overlayCanvasEl.style.touchAction = "none";
-    redraw(p);
   });
+  if (prevSelEntry) redraw(prevSelEntry, { skipThumb: true });
+  if (tool === "edittext") scheduleVisiblePagesRender(0);
   renderToolOptions();
 }
 
@@ -1890,9 +2023,12 @@ function setSelected(sel) {
 /* ---------------- 物件模型：繪製 ---------------- */
 
 function redraw(entry, opts) {
-  const ctx = entry.overlayCanvasEl.getContext("2d");
-  const scale = BACKING_DPR * state.zoom;
-  renderPageObjects(entry, ctx, scale, { withHandles: true, pasteboard: true });
+  if (!entry || !entry.overlayCanvasEl) return;
+  if (entry.overlayCanvasEl.width > 0 && entry.overlayCanvasEl.height > 0) {
+    const ctx = entry.overlayCanvasEl.getContext("2d");
+    const scale = getOverlayScale(entry);
+    renderPageObjects(entry, ctx, scale, { withHandles: true, pasteboard: true });
+  }
   if (!opts || !opts.skipThumb) scheduleThumbRender(entry);
 }
 
@@ -2548,8 +2684,9 @@ function drawRotateHandleGlyph(ctx, cx, topY, rotY) {
 
 // 框選多個物件時的預覽框：直接畫在 overlay canvas 上，框選範圍可以延伸到頁面四周的暫放區
 function drawMarqueePreview(entry, start, current) {
+  if (!entry.overlayCanvasEl.width) return;
   const ctx = entry.overlayCanvasEl.getContext("2d");
-  const scale = BACKING_DPR * state.zoom;
+  const scale = getOverlayScale(entry);
   const x0 = Math.min(start.x, current.x) - entry.cropX + PASTEBOARD_MARGIN;
   const y0 = Math.min(start.y, current.y) - entry.cropY + PASTEBOARD_MARGIN;
   const w = Math.abs(current.x - start.x);
@@ -2724,8 +2861,14 @@ function eventToCanvasXY(entry, e) {
   return { x: x * scaleX, y: y * scaleY };
 }
 function eventToPoint(entry, e) {
+  if (!entry.overlayCanvasEl.width || !entry.overlayCanvasEl.height) {
+    const rect = entry.overlayCanvasEl.getBoundingClientRect();
+    const x = e.target === entry.overlayCanvasEl && typeof e.offsetX === "number" ? e.offsetX : e.clientX - rect.left;
+    const y = e.target === entry.overlayCanvasEl && typeof e.offsetY === "number" ? e.offsetY : e.clientY - rect.top;
+    return { x: x / state.zoom + entry.cropX - PASTEBOARD_MARGIN, y: y / state.zoom + entry.cropY - PASTEBOARD_MARGIN };
+  }
   const xy = eventToCanvasXY(entry, e);
-  const s = BACKING_DPR * state.zoom;
+  const s = getOverlayScale(entry);
   // 換算回「原始（未裁切）頁面」座標系，物件的 x/y 才會跟裁切範圍無關、永遠對齊內容本身；
   // overlay-canvas 四周比頁面多留了一截暫放區（見 PASTEBOARD_MARGIN），要先扣掉才會對齊
   return { x: xy.x / s + entry.cropX - PASTEBOARD_MARGIN, y: xy.y / s + entry.cropY - PASTEBOARD_MARGIN };
@@ -3351,9 +3494,9 @@ function computeResizeSnapRatioLocked(entry, obj, x1, y1, ratio) {
 // 吸附輔助線：畫在 overlay canvas 上的洋紅色虛線，跟框選預覽框（drawMarqueePreview）用同一套
 // 座標換算（要加回 PASTEBOARD_MARGIN，因為暫放區的物件也要能正常吸附、畫出輔助線）。
 function drawSnapGuidesPreview(entry, guides) {
-  if (!guides || !guides.length) return;
+  if (!guides || !guides.length || !entry.overlayCanvasEl.width) return;
   const ctx = entry.overlayCanvasEl.getContext("2d");
-  const scale = BACKING_DPR * state.zoom;
+  const scale = getOverlayScale(entry);
   const toCanvasX = (x) => (x - entry.cropX + PASTEBOARD_MARGIN) * scale;
   const toCanvasY = (y) => (y - entry.cropY + PASTEBOARD_MARGIN) * scale;
   ctx.save();
@@ -5491,13 +5634,16 @@ async function tryRestoreEditableBackup(pdfjsDoc, fileName, isFirst) {
         cropX: saved.cropX, cropY: saved.cropY, cropW: saved.cropW, cropH: saved.cropH,
       };
       state.pages.push(entry);
-      await buildPageDOM(entry);
-      buildThumb(entry);
+      await buildPageDOM(entry, { lazy: true });
+      buildThumb(entry, { lazy: true });
     }
     if (isFirst && manifest.pageNumberConfig) {
       state.pageNumberConfig = manifest.pageNumberConfig;
-      state.pages.forEach((p) => redraw(p));
     }
+    renumber();
+    if (isFirst) centerViewerHorizontally();
+    await ensureVisiblePagesRendered();
+    scheduleVisibleThumbsRender();
     toast("偵測到先前用這個編輯器加過的物件，已還原成可以繼續編輯");
     return true;
   } catch (err) {
@@ -5626,9 +5772,13 @@ async function restoreSession(data) {
         cropX: saved.cropX, cropY: saved.cropY, cropW: saved.cropW, cropH: saved.cropH,
       };
       state.pages.push(entry);
-      await buildPageDOM(entry);
-      buildThumb(entry);
+      await buildPageDOM(entry, { lazy: true });
+      buildThumb(entry, { lazy: true });
     }
+    renumber();
+    centerViewerHorizontally();
+    await ensureVisiblePagesRendered();
+    scheduleVisibleThumbsRender();
     updateZoomLabel();
     setControlsEnabled(true);
     toast("已還原上次編輯");
@@ -5749,7 +5899,10 @@ $("#btnHardRefresh").addEventListener("click", forceHardRefresh);
 function setSidebarOpen(open) {
   $("#sidebar").classList.toggle("open", open);
   $("#sidebarBackdrop").hidden = !open;
-  if (open) setMoreMenuOpen(false);
+  if (open) {
+    setMoreMenuOpen(false);
+    scheduleVisibleThumbsRender();
+  }
 }
 $("#btnToggleSidebar").addEventListener("click", () => setSidebarOpen(true));
 $("#btnCloseSidebar").addEventListener("click", () => setSidebarOpen(false));
@@ -5803,6 +5956,7 @@ function applySidebarWidth(width, opts) {
   sidebarWidth = clamped;
   sidebarEl.style.setProperty("--sidebar-width", clamped + "px");
   updateExpandSidebarBtn();
+  scheduleVisibleThumbsRender();
   if (!opts || opts.save !== false) {
     try { localStorage.setItem(SIDEBAR_WIDTH_KEY, String(clamped)); } catch (e) {}
   }
@@ -5815,6 +5969,7 @@ function applyThumbSize(size, opts) {
   if (thumbSizeRange) thumbSizeRange.value = String(clamped);
   if (btnThumbZoomOut) btnThumbZoomOut.disabled = clamped <= MIN_THUMB_SIZE;
   if (btnThumbZoomIn) btnThumbZoomIn.disabled = clamped >= MAX_THUMB_SIZE;
+  scheduleVisibleThumbsRender();
   // 桌面版放大縮圖時，如果目前縮圖區比單張縮圖還窄，主動把縮圖區撐寬到裝得下，畫面才會立刻看到變大
   if (opts && opts.autoExpand && window.innerWidth > 760) {
     const needed = clamped + 40;
