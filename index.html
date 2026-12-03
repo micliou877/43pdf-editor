@@ -127,17 +127,21 @@
         <button id="btnThumbZoomIn" type="button" title="放大縮圖">＋</button>
       </div>
       <div class="sidebar-select-row">
-        <label class="sidebar-select-all" title="全選或取消全選頁面（按住 Shift 點核取方塊可連續選取一段頁面）">
+        <label class="sidebar-select-all" title="全選或取消全選頁面">
           <input type="checkbox" id="chkSelectAll" disabled>
           <span>全選</span>
         </label>
+        <div class="sidebar-sel-tools">
+          <button id="btnInvertSelect" class="mini-sel-btn" type="button" disabled title="反選全部頁面">反選</button>
+          <button id="btnBoxSelectMode" class="mini-sel-btn" type="button" disabled title="開啟後可直接拖曳拉框一次選多頁（平常也可按住 Shift／Ctrl 直接點縮圖，或從空白處拖曳框選）">⬚ 框選</button>
+        </div>
         <span id="thumbSelectedCount" class="sidebar-sel-count"></span>
       </div>
       <div class="sidebar-actions">
         <button id="btnExtract" disabled title="將勾選的頁面另存為新 PDF">📤 取出</button>
-        <button id="btnDeleteSelected" disabled title="刪除勾選的頁面">🗑 刪除</button>
-        <button id="btnRotateSelectedL" class="batch-rot-btn" disabled title="將勾選的頁面批次向左旋轉 90°">⟲</button>
-        <button id="btnRotateSelectedR" class="batch-rot-btn" disabled title="將勾選的頁面批次向右旋轉 90°">⟳</button>
+        <button id="btnDeleteSelected" disabled title="一次刪除所有勾選的頁面（Delete 鍵也可）">🗑 刪除</button>
+        <button id="btnRotateSelectedL" class="batch-rot-btn" disabled title="將勾選的頁面批次向左旋轉 90°">⟲ 左轉</button>
+        <button id="btnRotateSelectedR" class="batch-rot-btn" disabled title="將勾選的頁面批次向右旋轉 90°">⟳ 右轉</button>
       </div>
     </div>
     <div class="thumb-list" id="thumbList"></div>
@@ -336,7 +340,7 @@
         <div><kbd>Ctrl</kbd> + 滾輪<span>縮放頁面（在縮圖區可縮放縮圖）</span></div>
         <div><kbd>V</kbd> / <kbd>T</kbd> / <kbd>H</kbd> / <kbd>P</kbd> / <kbd>R</kbd> / <kbd>C</kbd><span>瀏覽／文字／螢光筆／畫筆／圖形／裁切</span></div>
         <div><kbd>Ctrl</kbd> + 拖曳縮圖<span>複製單頁或勾選的多頁到指定處</span></div>
-        <div><kbd>Shift</kbd> + 點縮圖核取方塊<span>連續勾選一整段頁面</span></div>
+        <div><kbd>Shift</kbd> / <kbd>Ctrl</kbd> + 點縮圖、拖曳框選<span>一次多選多頁以批次刪除／旋轉</span></div>
         <div><kbd>?</kbd><span>開啟此快捷鍵說明</span></div>
       </div>
     </div>

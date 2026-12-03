@@ -577,7 +577,7 @@ function attachPageSizeTip(entry) {
 function buildThumb(entry) {
   const item = document.createElement("div");
   item.className = "thumb-item";
-  item.draggable = true;
+  item.draggable = !thumbBoxSelectMode;
 
   const check = document.createElement("input");
   check.type = "checkbox";
@@ -618,11 +618,37 @@ function buildThumb(entry) {
   renderThumb(entry);
 
   item.addEventListener("click", (e) => {
+    if (suppressThumbClickOnce) {
+      suppressThumbClickOnce = false;
+      return;
+    }
     if (e.target === check || rotWrap.contains(e.target)) return;
+    const idx = state.pages.indexOf(entry);
+    // Shift+點縮圖：直接連續選取從上一次點擊到這一頁的整段頁面（不用瞄準小核取方塊）
+    if (e.shiftKey && lastCheckedPageIndex >= 0 && lastCheckedPageIndex < state.pages.length && idx >= 0) {
+      e.preventDefault();
+      const a = Math.min(lastCheckedPageIndex, idx);
+      const b = Math.max(lastCheckedPageIndex, idx);
+      for (let i = a; i <= b; i++) {
+        if (state.pages[i].thumbCheckEl) state.pages[i].thumbCheckEl.checked = true;
+      }
+      lastCheckedPageIndex = idx;
+      updateSelectionButtons();
+      return;
+    }
+    // Ctrl+點縮圖，或在「框選」模式下點縮圖：直接切換此頁選取狀態，不跳走也不收起側欄
+    if (e.ctrlKey || e.metaKey || thumbBoxSelectMode) {
+      e.preventDefault();
+      check.checked = !check.checked;
+      if (idx >= 0) lastCheckedPageIndex = idx;
+      updateSelectionButtons();
+      return;
+    }
+    if (idx >= 0) lastCheckedPageIndex = idx;
     if (state.viewMode === "scroll") {
       entry.outerEl.scrollIntoView({ behavior: "smooth", block: "center" });
     } else {
-      goToPage(state.pages.indexOf(entry));
+      goToPage(idx);
     }
     highlightCurrent(entry);
     setSidebarOpen(false);
@@ -997,15 +1023,31 @@ function showThumbContextMenu(entry, x, y) {
   const menu = document.createElement("div");
   menu.className = "thumb-context-menu";
   const idx = state.pages.indexOf(entry);
-  const items = [
+  const selected = getCheckedPages();
+  const items = [];
+  // 若右鍵點擊的是已多選頁面之一，優先提供批次旋轉／取出／刪除所選頁面
+  if (selected.length > 1 && selected.includes(entry)) {
+    items.push(
+      { label: `⟲ 批次向左旋轉（${selected.length} 頁）`, action: () => rotateSelectedPages(-90) },
+      { label: `⟳ 批次向右旋轉（${selected.length} 頁）`, action: () => rotateSelectedPages(90) },
+      { label: `📤 取出所選（${selected.length} 頁）`, action: () => openExportModal(selected, "取出頁面.pdf") },
+      { label: `🗑 刪除所選（${selected.length} 頁）`, action: () => deleteSelectedPages() },
+      { sep: true }
+    );
+  }
+  items.push(
     { label: "📄 複製此頁", action: () => duplicatePage(entry) },
     { label: "➕ 在此頁後插入空白頁", action: () => insertBlankPage(entry) },
-    { label: "🗑 刪除此頁", action: () => deleteSinglePage(entry) },
-  ];
+    { label: "🗑 刪除此頁", action: () => deleteSinglePage(entry) }
+  );
   // 拖曳排序（HTML5 drag-and-drop）在手機觸控上沒辦法用，所以用選單按鈕做替代方案
   if (idx > 0) items.push({ label: "⬆️ 上移一頁", action: () => reorderPages(entry, state.pages[idx - 1]) });
   if (idx < state.pages.length - 1) items.push({ label: "⬇️ 下移一頁", action: () => reorderPages(entry, state.pages[idx + 1]) });
   items.forEach((it) => {
+    if (it.sep) {
+      menu.appendChild(document.createElement("hr"));
+      return;
+    }
     const b = document.createElement("button");
     b.textContent = it.label;
     b.addEventListener("click", () => {
@@ -1139,15 +1181,43 @@ async function insertFileAtIndex(file, index) {
 }
 
 let lastCheckedPageIndex = -1;
+let thumbBoxSelectMode = false;
+let suppressThumbClickOnce = false;
+
+function getCheckedPages() {
+  return state.pages.filter((p) => p.thumbCheckEl && p.thumbCheckEl.checked);
+}
+
+function setThumbBoxSelectMode(on) {
+  thumbBoxSelectMode = !!on;
+  const btn = $("#btnBoxSelectMode");
+  if (btn) btn.classList.toggle("active", thumbBoxSelectMode);
+  thumbList.classList.toggle("box-select-mode", thumbBoxSelectMode);
+  state.pages.forEach((p) => {
+    if (p.thumbItemEl) p.thumbItemEl.draggable = !thumbBoxSelectMode;
+  });
+}
 
 function updateSelectionButtons() {
   const total = state.pages.length;
-  const checkedCount = state.pages.filter((p) => p.thumbCheckEl && p.thumbCheckEl.checked).length;
+  let checkedCount = 0;
+  state.pages.forEach((p) => {
+    const isChecked = !!(p.thumbCheckEl && p.thumbCheckEl.checked);
+    if (isChecked) checkedCount++;
+    if (p.thumbItemEl) p.thumbItemEl.classList.toggle("selected", isChecked);
+  });
   const anyChecked = checkedCount > 0;
   ["btnExtract", "btnDeleteSelected", "btnRotateSelectedL", "btnRotateSelectedR"].forEach((id) => {
     const el = $("#" + id);
     if (el) el.disabled = !anyChecked;
   });
+  const delBtn = $("#btnDeleteSelected");
+  if (delBtn) delBtn.textContent = anyChecked ? `🗑 刪除 (${checkedCount})` : "🗑 刪除";
+  ["btnInvertSelect", "btnBoxSelectMode"].forEach((id) => {
+    const el = $("#" + id);
+    if (el) el.disabled = total === 0;
+  });
+  if (total === 0 && thumbBoxSelectMode) setThumbBoxSelectMode(false);
   const chkAll = $("#chkSelectAll");
   if (chkAll) {
     chkAll.disabled = total === 0;
@@ -1156,7 +1226,7 @@ function updateSelectionButtons() {
   }
   const countEl = $("#thumbSelectedCount");
   if (countEl) {
-    countEl.textContent = checkedCount > 0 ? `已選 ${checkedCount} / ${total} 頁` : total > 0 ? `共 ${total} 頁` : "";
+    countEl.textContent = checkedCount > 0 ? `已選 ${checkedCount}/${total}` : total > 0 ? `共 ${total} 頁` : "";
   }
 }
 
@@ -1169,11 +1239,109 @@ $("#chkSelectAll").addEventListener("change", () => {
   updateSelectionButtons();
 });
 
+if ($("#btnInvertSelect")) {
+  $("#btnInvertSelect").addEventListener("click", () => {
+    state.pages.forEach((p) => {
+      if (p.thumbCheckEl) p.thumbCheckEl.checked = !p.thumbCheckEl.checked;
+    });
+    lastCheckedPageIndex = -1;
+    updateSelectionButtons();
+  });
+}
+
+if ($("#btnBoxSelectMode")) {
+  $("#btnBoxSelectMode").addEventListener("click", () => {
+    setThumbBoxSelectMode(!thumbBoxSelectMode);
+    if (thumbBoxSelectMode) toast("已開啟縮圖框選模式：直接拖曳可一次選多頁，按 Esc 結束");
+  });
+}
+
+// 縮圖區滑鼠拖曳框選：在空白處／間距拖曳隨時可框選；開啟「⬚ 框選」模式時從縮圖上直接拖曳也能框選
+let thumbMarqueeState = null;
+function rectsOverlap(a, b) {
+  return a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
+}
+function ensureThumbMarqueeEl() {
+  let el = $("#thumbMarquee");
+  if (!el) {
+    el = document.createElement("div");
+    el.id = "thumbMarquee";
+    el.className = "thumb-marquee";
+    el.hidden = true;
+    document.body.appendChild(el);
+  }
+  return el;
+}
+thumbList.addEventListener("pointerdown", (e) => {
+  if (e.button !== 0 || !state.pages.length) return;
+  if (e.target.closest("input, button")) return;
+  const onEmptyArea = e.target === thumbList;
+  if (!onEmptyArea && !thumbBoxSelectMode) return;
+  e.preventDefault();
+  thumbMarqueeState = {
+    pointerId: e.pointerId,
+    startX: e.clientX,
+    startY: e.clientY,
+    curX: e.clientX,
+    curY: e.clientY,
+    active: false,
+    additive: !!(e.ctrlKey || e.metaKey || e.shiftKey),
+    baseChecked: state.pages.map((p) => !!(p.thumbCheckEl && p.thumbCheckEl.checked)),
+    el: ensureThumbMarqueeEl(),
+  };
+  try { thumbList.setPointerCapture(e.pointerId); } catch (err) {}
+});
+thumbList.addEventListener("pointermove", (e) => {
+  if (!thumbMarqueeState) return;
+  const ms = thumbMarqueeState;
+  ms.curX = e.clientX;
+  ms.curY = e.clientY;
+  if (!ms.active) {
+    if (Math.hypot(ms.curX - ms.startX, ms.curY - ms.startY) < 5) return;
+    ms.active = true;
+    ms.el.hidden = false;
+  }
+  // 拖到清單頂部／底部邊緣時自動捲動，方便連續框選多頁
+  const lr = thumbList.getBoundingClientRect();
+  if (e.clientY < lr.top + 24) thumbList.scrollTop -= 14;
+  else if (e.clientY > lr.bottom - 24) thumbList.scrollTop += 14;
+
+  const left = Math.max(lr.left, Math.min(ms.startX, ms.curX));
+  const top = Math.max(lr.top, Math.min(ms.startY, ms.curY));
+  const right = Math.min(lr.right, Math.max(ms.startX, ms.curX));
+  const bottom = Math.min(lr.bottom, Math.max(ms.startY, ms.curY));
+  ms.el.style.left = left + "px";
+  ms.el.style.top = top + "px";
+  ms.el.style.width = Math.max(0, right - left) + "px";
+  ms.el.style.height = Math.max(0, bottom - top) + "px";
+
+  const box = { left, top, right, bottom };
+  state.pages.forEach((p, i) => {
+    if (!p.thumbItemEl || !p.thumbCheckEl) return;
+    const hit = rectsOverlap(box, p.thumbItemEl.getBoundingClientRect());
+    p.thumbCheckEl.checked = ms.additive ? (ms.baseChecked[i] || hit) : hit;
+  });
+  updateSelectionButtons();
+});
+["pointerup", "pointercancel"].forEach((ev) =>
+  thumbList.addEventListener(ev, () => {
+    if (!thumbMarqueeState) return;
+    const ms = thumbMarqueeState;
+    thumbMarqueeState = null;
+    ms.el.hidden = true;
+    try { thumbList.releasePointerCapture(ms.pointerId); } catch (err) {}
+    if (ms.active) {
+      suppressThumbClickOnce = true;
+      setTimeout(() => { suppressThumbClickOnce = false; }, 50);
+    }
+  })
+);
+
 $("#btnRotateSelectedL").addEventListener("click", () => rotateSelectedPages(-90));
 $("#btnRotateSelectedR").addEventListener("click", () => rotateSelectedPages(90));
 
 function rotateSelectedPages(delta) {
-  const selected = state.pages.filter((p) => p.thumbCheckEl && p.thumbCheckEl.checked);
+  const selected = getCheckedPages();
   if (!selected.length) return;
   selected.forEach((entry) => rotatePage(entry, delta));
   toast(`已旋轉 ${selected.length} 頁`);
@@ -1189,8 +1357,8 @@ function rotatePage(entry, delta) {
   scheduleAutosave();
 }
 
-$("#btnDeleteSelected").addEventListener("click", async () => {
-  const toDelete = state.pages.filter((p) => p.thumbCheckEl.checked);
+async function deleteSelectedPages() {
+  const toDelete = getCheckedPages();
   if (!toDelete.length) return;
   if (toDelete.length === state.pages.length) {
     toast("不能刪除全部頁面", true);
@@ -1208,10 +1376,14 @@ $("#btnDeleteSelected").addEventListener("click", async () => {
     entry.thumbItemEl.remove();
     state.pages.splice(state.pages.indexOf(entry), 1);
   });
+  lastCheckedPageIndex = -1;
   renumber();
   updateSelectionButtons();
   scheduleAutosave();
-});
+  toast(`已刪除 ${toDelete.length} 頁`);
+}
+
+$("#btnDeleteSelected").addEventListener("click", deleteSelectedPages);
 
 function showConfirm(message) {
   return new Promise((resolve) => {
@@ -4128,6 +4300,7 @@ document.addEventListener("keydown", (e) => {
     }
     if (closeTopModal()) return;
     if (state.currentTextEditor) { closeTextEditor(true); return; }
+    if (thumbBoxSelectMode) { setThumbBoxSelectMode(false); return; }
     if (state.selected) {
       const prev = state.selected.entry;
       setSelected(null);
@@ -4150,6 +4323,9 @@ document.addEventListener("keydown", (e) => {
   } else if ((e.key === "Delete" || e.key === "Backspace") && state.selected) {
     e.preventDefault();
     deleteSelected();
+  } else if ((e.key === "Delete" || e.key === "Backspace") && !state.selected && getCheckedPages().length) {
+    e.preventDefault();
+    deleteSelectedPages();
   } else if (e.ctrlKey && key === "c" && state.selected) {
     e.preventDefault();
     copySelectedObject();
