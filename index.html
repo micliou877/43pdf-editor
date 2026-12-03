@@ -307,10 +307,15 @@
       </select>
     </label>
     <label class="checkbox">
+      <input type="checkbox" id="expVectorCrop" checked>
+      <span>裁切頁面維持向量原圖（檔案小、保留文字層）</span>
+    </label>
+    <p style="margin:-6px 0 0;font-size:12px;color:var(--label-e);">若需將裁切框外的機密內容徹底塗除，請取消勾選此項。</p>
+    <label class="checkbox">
       <input type="checkbox" id="expIncludeBackup" checked>
       <span>內嵌「再次編輯資料」</span>
     </label>
-    <p style="margin:-6px 0 0;font-size:12px;color:var(--label-e);">勾選後用本編輯器重開檔案時，物件仍可繼續修改；取消勾選可縮小檔案體積。</p>
+    <p style="margin:-6px 0 0;font-size:12px;color:var(--label-e);">勾選後用本編輯器重開檔案時，物件仍可繼續修改；取消勾選可再縮小檔案體積。</p>
     <div class="modal-actions">
       <button id="expCancel" type="button">取消</button>
       <button id="expApply" type="button" class="primary">⬇️ 開始下載</button>

@@ -5417,8 +5417,9 @@ $("#expApply").addEventListener("click", async () => {
   if (!/\.pdf$/i.test(name)) name += ".pdf";
   const scale = Number($("#expQuality").value) || EXPORT_SCALE;
   const includeBackup = $("#expIncludeBackup").checked;
+  const vectorCrop = $("#expVectorCrop") ? $("#expVectorCrop").checked : true;
   $("#exportModal").hidden = true;
-  await exportPages(entries, name, { scale, includeBackup });
+  await exportPages(entries, name, { scale, includeBackup, vectorCrop });
 });
 $("#expFileName").addEventListener("keydown", (e) => {
   if (e.key === "Enter") $("#expApply").click();
@@ -5467,16 +5468,272 @@ function ensureImagesLoaded(entry) {
   );
 }
 
+function bytesToDataUrl(bytes, mimeType) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result);
+    reader.onerror = reject;
+    reader.readAsDataURL(new Blob([bytes], { type: mimeType || "application/octet-stream" }));
+  });
+}
+
+function getDataUrlMime(dataUrl) {
+  const m = /^data:([^;,]+)/i.exec(dataUrl || "");
+  return m ? m[1].toLowerCase() : "image/png";
+}
+
+function isImageCropped(obj) {
+  const c = obj.crop;
+  return !!(c && (c.x > 0.001 || c.y > 0.001 || c.w < 0.999 || c.h < 0.999));
+}
+
+// 取得圖片物件對應的 pdf-lib 嵌入資源（同圖跨頁自動共用一份 XObject，不放大重編、JPEG 維持 JPEG、PNG 截圖維持原解析度 PNG）
+async function getEmbeddedImageForExport(outDoc, obj, imageCache) {
+  const cropped = isImageCropped(obj);
+  const cropKey = cropped
+    ? `${obj.crop.x.toFixed(4)},${obj.crop.y.toFixed(4)},${obj.crop.w.toFixed(4)},${obj.crop.h.toFixed(4)}`
+    : "full";
+  const cacheKey = cropKey + "|" + obj.dataUrl;
+  if (imageCache.has(cacheKey)) return imageCache.get(cacheKey);
+
+  const mime = getDataUrlMime(obj.dataUrl);
+  let pdfImg = null;
+  if (!cropped && (mime === "image/jpeg" || mime === "image/jpg")) {
+    const bytes = await dataUrlToBytes(obj.dataUrl);
+    pdfImg = await outDoc.embedJpg(bytes);
+  } else if (!cropped && mime === "image/png") {
+    const bytes = await dataUrlToBytes(obj.dataUrl);
+    pdfImg = await outDoc.embedPng(bytes);
+  } else {
+    // 已裁切過或非 JPG/PNG 格式（如 WebP）：只依實際裁切後的原始像素大小輸出一次，不拉大成 3x 全頁
+    const img = obj._img;
+    if (!img || !img.complete || !img.naturalWidth) return null;
+    const crop = obj.crop || { x: 0, y: 0, w: 1, h: 1 };
+    const sx = Math.round(crop.x * img.naturalWidth);
+    const sy = Math.round(crop.y * img.naturalHeight);
+    const sw = Math.max(1, Math.round(crop.w * img.naturalWidth));
+    const sh = Math.max(1, Math.round(crop.h * img.naturalHeight));
+    const c = document.createElement("canvas");
+    c.width = sw;
+    c.height = sh;
+    c.getContext("2d").drawImage(img, sx, sy, sw, sh, 0, 0, sw, sh);
+    const useJpg = mime === "image/jpeg" || mime === "image/jpg";
+    const outUrl = useJpg ? c.toDataURL("image/jpeg", 0.9) : c.toDataURL("image/png");
+    const bytes = await dataUrlToBytes(outUrl);
+    pdfImg = useJpg ? await outDoc.embedJpg(bytes) : await outDoc.embedPng(bytes);
+  }
+  imageCache.set(cacheKey, pdfImg);
+  return pdfImg;
+}
+
+// 計算單一標註物件在「裁切後頁面座標系」中的安全包圍盒（含雲型線弧度／索引符號箭頭／邊框粗細）
+function getExportObjBoundsInPage(obj, cropX, cropY) {
+  if (obj._imageDecorOf) {
+    const imgObj = obj._imageDecorOf;
+    const b = getSelectionBBox([imgObj]);
+    const pad = (imgObj.border && imgObj.border.enabled ? imgObj.border.width : 0) + 4;
+    return { x0: b.x - cropX - pad, y0: b.y - cropY - pad, x1: b.x + b.w - cropX + pad, y1: b.y + b.h - cropY + pad };
+  }
+  if (obj.type === "text" && (!obj._w || !obj._h)) {
+    const box = measureTextBoxPt(obj.text, obj.fontSize);
+    obj._w = box.w;
+    obj._h = box.h;
+  }
+  const b = getSelectionBBox([obj]);
+  let pad = 4;
+  if (obj.type === "cloud") pad = 24 + (obj.strokeWidth || 3);
+  else if (obj.type === "indexmark") pad = Math.abs(obj.w || 40) * 0.16 + (obj.strokeWidth || 2) + 2;
+  else if (obj.type === "rect" || obj.type === "ellipse") pad = (obj.strokeWidth || 3) + 4;
+  else if (obj.type === "text") pad = (obj.border && obj.border.enabled ? obj.border.width : 0) + 6;
+  else if (obj.type === "pen" || obj.type === "highlight") pad = (obj.width || 6) + 4;
+  return { x0: b.x - cropX - pad, y0: b.y - cropY - pad, x1: b.x + b.w - cropX + pad, y1: b.y + b.h - cropY + pad };
+}
+
+function drawImageDecorationsOnly(ctx, obj, scale) {
+  if (obj.border && obj.border.enabled) {
+    ctx.save();
+    ctx.strokeStyle = obj.border.color;
+    ctx.lineWidth = Math.max(1, obj.border.width * scale);
+    ctx.strokeRect(obj.x * scale, obj.y * scale, obj.w * scale, obj.h * scale);
+    ctx.restore();
+  }
+  if (obj.dateStamp && obj.dateStamp.enabled && obj.dateStamp.date) {
+    drawImageDateStamp(ctx, obj, scale);
+  }
+}
+
+// 只針對一群連續的非圖片標註（文字／圖形／畫筆／螢光筆／索引符號／照片邊框日期章）裁切出最小實際範圍輸出 PNG
+async function drawAnnotationRunOntoPdfPage(outDoc, pdfPage, entry, runItems, boxX, boxY, boxW, boxH, expScale) {
+  if (!runItems.length) return;
+  const cropX = entry.cropX || 0, cropY = entry.cropY || 0;
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (const item of runItems) {
+    const rb = getExportObjBoundsInPage(item, cropX, cropY);
+    x0 = Math.min(x0, rb.x0);
+    y0 = Math.min(y0, rb.y0);
+    x1 = Math.max(x1, rb.x1);
+    y1 = Math.max(y1, rb.y1);
+  }
+  // 鉗制在實際頁面可視範圍內（暫放區內容不印出）
+  x0 = Math.max(0, Math.floor(x0));
+  y0 = Math.max(0, Math.floor(y0));
+  x1 = Math.min(boxW, Math.ceil(x1));
+  y1 = Math.min(boxH, Math.ceil(y1));
+  const bw = x1 - x0, bh = y1 - y0;
+  if (bw <= 0 || bh <= 0) return;
+
+  const c = document.createElement("canvas");
+  c.width = Math.max(1, Math.round(bw * expScale));
+  c.height = Math.max(1, Math.round(bh * expScale));
+  const ctx = c.getContext("2d");
+  ctx.save();
+  ctx.translate(-(cropX + x0) * expScale, -(cropY + y0) * expScale);
+
+  const drawItem = (item) => {
+    const target = item._imageDecorOf || item;
+    if (target.rotation && target.type !== "indexmark") {
+      const center = getCenter(target);
+      ctx.save();
+      ctx.translate(center.x * expScale, center.y * expScale);
+      ctx.rotate((target.rotation * Math.PI) / 180);
+      ctx.translate(-center.x * expScale, -center.y * expScale);
+      if (item._imageDecorOf) drawImageDecorationsOnly(ctx, target, expScale);
+      else drawObject(ctx, target, expScale, entry);
+      ctx.restore();
+    } else {
+      if (item._imageDecorOf) drawImageDecorationsOnly(ctx, target, expScale);
+      else drawObject(ctx, target, expScale, entry);
+    }
+  };
+
+  let i = 0;
+  while (i < runItems.length) {
+    if (!runItems[i]._imageDecorOf && runItems[i].type === "highlight") {
+      const hRun = [];
+      while (i < runItems.length && !runItems[i]._imageDecorOf && runItems[i].type === "highlight") {
+        hRun.push(runItems[i]);
+        i++;
+      }
+      drawHighlightRun(ctx, hRun, expScale);
+    } else {
+      drawItem(runItems[i]);
+      i++;
+    }
+  }
+  ctx.restore();
+
+  const bytes = await dataUrlToBytes(c.toDataURL("image/png"));
+  const png = await outDoc.embedPng(bytes);
+  pdfPage.drawImage(png, {
+    x: boxX + x0,
+    y: boxY + (boxH - y0 - bh),
+    width: bw,
+    height: bh,
+  });
+}
+
+// 混合瘦身匯出單頁標註：圖片獨立原生嵌入（同圖共用 XObject）、其餘標註按疊放順序切最小外框局部 PNG，維持 100% 所見即所得
+async function drawPageLayersSlim(outDoc, pdfPage, entry, boxX, boxY, boxW, boxH, expScale, imageCache) {
+  const cropX = entry.cropX || 0, cropY = entry.cropY || 0;
+
+  // 1. 浮水印（最底層）
+  if (entry.watermark) {
+    const wmScale = Math.min(expScale, 2);
+    const c = document.createElement("canvas");
+    c.width = Math.max(1, Math.round(boxW * wmScale));
+    c.height = Math.max(1, Math.round(boxH * wmScale));
+    const ctx = c.getContext("2d");
+    ctx.save();
+    ctx.translate(-cropX * wmScale, -cropY * wmScale);
+    drawWatermarkObj(ctx, entry.watermark, wmScale, boxW * wmScale, boxH * wmScale, entry);
+    ctx.restore();
+    const bytes = await dataUrlToBytes(c.toDataURL("image/png"));
+    const png = await outDoc.embedPng(bytes);
+    pdfPage.drawImage(png, { x: boxX, y: boxY, width: boxW, height: boxH });
+  }
+
+  // 2. 依嚴格疊放順序處理所有物件：圖片原生嵌入，中間夾雜的文字／圖形／畫筆切成局部最小 PNG
+  const objs = (entry.objects || []).filter((o) => !o._editing);
+  let pendingRun = [];
+  const flushRun = async () => {
+    if (!pendingRun.length) return;
+    await drawAnnotationRunOntoPdfPage(outDoc, pdfPage, entry, pendingRun, boxX, boxY, boxW, boxH, expScale);
+    pendingRun = [];
+  };
+
+  for (const obj of objs) {
+    if (obj.type === "image") {
+      await flushRun();
+      const pdfImg = await getEmbeddedImageForExport(outDoc, obj, imageCache);
+      if (pdfImg) {
+        const ix0 = Math.min(obj.x, obj.x + obj.w) - cropX;
+        const iy0 = Math.min(obj.y, obj.y + obj.h) - cropY;
+        const iw = Math.abs(obj.w), ih = Math.abs(obj.h);
+        if (iw > 0.1 && ih > 0.1) {
+          const deg = obj.rotation || 0;
+          const cx = ix0 + iw / 2, cy = iy0 + ih / 2;
+          const pdfCx = boxX + cx, pdfCy = boxY + (boxH - cy);
+          const rad = (-deg * Math.PI) / 180;
+          const vx = (iw / 2) * Math.cos(rad) - (ih / 2) * Math.sin(rad);
+          const vy = (iw / 2) * Math.sin(rad) + (ih / 2) * Math.cos(rad);
+          pdfPage.drawImage(pdfImg, {
+            x: pdfCx - vx,
+            y: pdfCy - vy,
+            width: iw,
+            height: ih,
+            rotate: degrees(-deg),
+          });
+        }
+      }
+      if ((obj.border && obj.border.enabled) || (obj.dateStamp && obj.dateStamp.enabled && obj.dateStamp.date)) {
+        pendingRun.push({ _imageDecorOf: obj });
+      }
+    } else {
+      pendingRun.push(obj);
+    }
+  }
+  await flushRun();
+
+  // 3. 頁碼（最上層，只切頂部或底部細條，不用畫整頁）
+  if (state.pageNumberConfig) {
+    const cfg = state.pageNumberConfig;
+    const isTop = (cfg.position || "bottom-center").startsWith("top");
+    const stripH = Math.min(boxH, Math.max(64, (cfg.fontSize || 12) * 2.5 + 40));
+    const stripY = isTop ? 0 : boxH - stripH;
+    const c = document.createElement("canvas");
+    c.width = Math.max(1, Math.round(boxW * expScale));
+    c.height = Math.max(1, Math.round(stripH * expScale));
+    const ctx = c.getContext("2d");
+    ctx.save();
+    ctx.translate(0, -stripY * expScale);
+    drawPageNumberObj(ctx, cfg, expScale, boxW * expScale, boxH * expScale, entry);
+    ctx.restore();
+    const bytes = await dataUrlToBytes(c.toDataURL("image/png"));
+    const png = await outDoc.embedPng(bytes);
+    pdfPage.drawImage(png, {
+      x: boxX,
+      y: boxY + (boxH - stripY - stripH),
+      width: boxW,
+      height: stripH,
+    });
+  }
+}
+
 async function exportPages(pageEntries, fileName, opts) {
   const expScale = (opts && opts.scale) || EXPORT_SCALE;
   const includeBackup = opts && opts.includeBackup != null ? opts.includeBackup : true;
+  const vectorCrop = opts && opts.vectorCrop != null ? opts.vectorCrop : true;
   showLoading("匯出 PDF 中…");
   try {
     const outDoc = await PDFDocument.create();
+    const imageCache = new Map(); // 跨頁共用相同圖片的 PDF XObject
     for (const entry of pageEntries) {
+      ensureCropDefaults(entry);
       const totalRotation = (((entry.baseRotation + entry.userDelta) % 360) + 360) % 360;
+      const cropped = isCropped(entry);
 
-      if (isCropped(entry)) {
+      if (cropped && !vectorCrop) {
+        // 使用者明確取消「維持向量原圖」：整頁點陣化以徹底清除裁切框外機密內容
         await ensureImagesLoaded(entry);
         const cw = entry.cropW, ch = entry.cropH;
         const scale = expScale * CSS_SCALE;
@@ -5507,22 +5764,26 @@ async function exportPages(pageEntries, fileName, opts) {
       outDoc.addPage(copied);
       copied.setRotation(degrees(totalRotation));
 
+      const view = entry.pdfjsPage.view; // [vx0, vy0, vx1, vy1]
+      let boxX = view[0], boxY = view[1], boxW = view[2] - view[0], boxH = view[3] - view[1];
+      if (cropped) {
+        // 原生向量裁切／延伸：只改 MediaBox／CropBox（0 KB 增加，保留原始向量與文字層）
+        boxX = view[0] + entry.cropX;
+        boxY = view[3] - (entry.cropY + entry.cropH);
+        boxW = entry.cropW;
+        boxH = entry.cropH;
+        copied.setMediaBox(boxX, boxY, boxW, boxH);
+        copied.setCropBox(boxX, boxY, boxW, boxH);
+      }
+
       if ((entry.objects && entry.objects.length) || entry.watermark || state.pageNumberConfig) {
         await ensureImagesLoaded(entry);
-        const w = copied.getWidth(), h = copied.getHeight();
-        const c = document.createElement("canvas");
-        c.width = Math.max(1, Math.round(w * expScale));
-        c.height = Math.max(1, Math.round(h * expScale));
-        renderPageObjects(entry, c.getContext("2d"), expScale, { withHandles: false });
-        const dataUrl = c.toDataURL("image/png");
-        const bytes = await dataUrlToBytes(dataUrl);
-        const png = await outDoc.embedPng(bytes);
-        copied.drawImage(png, { x: 0, y: 0, width: w, height: h });
+        await drawPageLayersSlim(outDoc, copied, entry, boxX, boxY, boxW, boxH, expScale, imageCache);
       }
     }
     if (includeBackup) {
       try {
-        const backup = await buildEditableBackup(pageEntries, expScale);
+        const backup = await buildEditableBackup(pageEntries, expScale, vectorCrop);
         await outDoc.attach(new TextEncoder().encode(JSON.stringify(backup.manifest)), EDITABLE_DATA_NAME, {
           mimeType: "application/json",
           description: "43PDF 編輯器內部資料，用這個編輯器重新開啟時會用來還原成可編輯的物件；其他 PDF 軟體可以忽略，不影響正常開啟與列印。",
@@ -5531,6 +5792,12 @@ async function exportPages(pageEntries, fileName, opts) {
           mimeType: "application/pdf",
           description: "43PDF 編輯器內部資料：未加註的原始頁面內容。",
         });
+        for (const asset of backup.assets) {
+          await outDoc.attach(asset.bytes, asset.filename, {
+            mimeType: asset.mimeType,
+            description: "43PDF 編輯器內部圖片資源（去重共用）。",
+          });
+        }
       } catch (err) {
         console.warn("附加可編輯備份資料失敗", err);
       }
@@ -5538,7 +5805,9 @@ async function exportPages(pageEntries, fileName, opts) {
 
     const bytes = await outDoc.save();
     downloadBytes(bytes, fileName);
-    toast("匯出完成，已開始下載");
+    const kb = Math.round(bytes.length / 1024);
+    const sizeText = kb >= 1024 ? `${(kb / 1024).toFixed(2)} MB` : `${kb} KB`;
+    toast(`匯出完成（${sizeText}），已開始下載`);
   } catch (err) {
     console.error(err);
     toast("匯出失敗：" + err.message, true);
@@ -5548,21 +5817,45 @@ async function exportPages(pageEntries, fileName, opts) {
 }
 
 /* ---------------- 下載後用這個編輯器重新打開，物件仍然可以編輯 ---------------- */
-// 匯出時，除了一般看得到的內容（物件已經畫成圖蓋在頁面上，任何 PDF 軟體都看得到），
-// 額外用 PDF 的「嵌入檔案」偷偷多存一份「原始未加註頁面」＋「物件資料（位置／顏色／文字…）」。
-// 一般 PDF 閱讀器會忽略這兩個附件；只有這個編輯器自己重新開啟同一個檔案時，才會認出來，
-// 用那份乾淨的原始內容＋物件資料重建編輯狀態，而不是用匯出時蓋上去、已經印死的那張圖。
 const EDITABLE_DATA_NAME = "43pdf-editor-data.json";
 const EDITABLE_SRC_NAME = "43pdf-editor-original.pdf";
 
-async function buildEditableBackup(pageEntries, expScale) {
+// v2 備份格式：相同圖片只存一份二進位附件（不重複塞 Base64 進 JSON），向量裁切頁面也直接沿用原始 PDF 向量頁
+async function buildEditableBackup(pageEntries, expScale, vectorCrop) {
   const backupScale = expScale || EXPORT_SCALE;
+  const keepVectorCrop = vectorCrop != null ? vectorCrop : true;
   const srcDoc = await PDFDocument.create();
   const pages = [];
+  const assetByDataUrl = new Map();
+  const assets = [];
+
+  const internAsset = async (dataUrl) => {
+    if (!dataUrl || typeof dataUrl !== "string" || !dataUrl.startsWith("data:")) return null;
+    if (assetByDataUrl.has(dataUrl)) return assetByDataUrl.get(dataUrl);
+    const mimeType = getDataUrlMime(dataUrl);
+    const ext = mimeType.includes("jpeg") || mimeType.includes("jpg") ? "jpg" : mimeType.includes("webp") ? "webp" : "png";
+    const filename = `43pdf-asset-${assets.length}.${ext}`;
+    const bytes = await dataUrlToBytes(dataUrl);
+    assets.push({ filename, bytes, mimeType });
+    assetByDataUrl.set(dataUrl, filename);
+    return filename;
+  };
+
   for (const entry of pageEntries) {
-    if (isCropped(entry)) {
-      // 裁切／延伸過的頁面本來就沒有乾淨的向量內容可以保留，只好另外畫一張「沒有疊物件」
-      // 的乾淨版本當作這一頁的原始內容（跟匯出主流程的做法一樣，只是不疊 renderPageObjects）。
+    const cleanedObjs = cleanObjects(entry.objects);
+    for (const o of cleanedObjs) {
+      if (o.type === "image" && o.dataUrl) {
+        const ref = await internAsset(o.dataUrl);
+        if (ref) { o.assetRef = ref; delete o.dataUrl; }
+      }
+    }
+    let wmCopy = entry.watermark ? { ...entry.watermark } : null;
+    if (wmCopy && wmCopy.mode === "image" && wmCopy.dataUrl) {
+      const ref = await internAsset(wmCopy.dataUrl);
+      if (ref) { wmCopy.assetRef = ref; delete wmCopy.dataUrl; }
+    }
+
+    if (isCropped(entry) && !keepVectorCrop) {
       const totalRotation = (((entry.baseRotation + entry.userDelta) % 360) + 360) % 360;
       const cw = entry.cropW, ch = entry.cropH;
       const scale = backupScale * CSS_SCALE;
@@ -5582,7 +5875,7 @@ async function buildEditableBackup(pageEntries, expScale) {
       const png = await srcDoc.embedPng(bytes);
       srcDoc.addPage([cw, ch]).drawImage(png, { x: 0, y: 0, width: cw, height: ch });
       pages.push({
-        objects: cleanObjects(entry.objects), watermark: entry.watermark,
+        objects: cleanedObjs, watermark: wmCopy,
         baseRotation: 0, userDelta: totalRotation,
         cropX: 0, cropY: 0, cropW: cw, cropH: ch,
       });
@@ -5591,19 +5884,18 @@ async function buildEditableBackup(pageEntries, expScale) {
       const [copied] = await srcDoc.copyPages(libDoc, [entry.pageIndexInSource]);
       srcDoc.addPage(copied);
       pages.push({
-        objects: cleanObjects(entry.objects), watermark: entry.watermark,
+        objects: cleanedObjs, watermark: wmCopy,
         baseRotation: entry.baseRotation, userDelta: entry.userDelta,
         cropX: entry.cropX, cropY: entry.cropY, cropW: entry.cropW, cropH: entry.cropH,
       });
     }
   }
   const srcBytes = await srcDoc.save();
-  const manifest = { app: "43pdf-editor", version: 1, pageNumberConfig: state.pageNumberConfig, pages };
-  return { manifest, srcBytes };
+  const manifest = { app: "43pdf-editor", version: 2, pageNumberConfig: state.pageNumberConfig, pages };
+  return { manifest, srcBytes, assets };
 }
 
-// 檢查剛讀進來的 PDF 裡有沒有藏著我們自己的備份資料，有的話就用它重建可編輯的頁面，
-// 回傳 true／false 表示有沒有成功還原（false 的話呼叫端要照一般方式把頁面加進去）。
+// 檢查剛讀進來的 PDF 裡有沒有藏著我們自己的備份資料（同時相容 v1 內嵌 Base64 與 v2 去重圖片附件）
 async function tryRestoreEditableBackup(pdfjsDoc, fileName, isFirst) {
   let attachments;
   try {
@@ -5622,15 +5914,42 @@ async function tryRestoreEditableBackup(pdfjsDoc, fileName, isFirst) {
     const pristineDoc = await pdfjsLib.getDocument({ data: srcAtt.content.slice() }).promise;
     if (pristineDoc.numPages !== manifest.pages.length) return false; // 資料對不上，保守起見當作沒有備份
 
+    // 還原 v2 獨立二進位圖片附件（每個附件只轉一次 dataUrl，多頁共用）
+    const assetUrlCache = new Map();
+    const resolveAssetRef = async (ref) => {
+      if (!ref) return null;
+      if (assetUrlCache.has(ref)) return assetUrlCache.get(ref);
+      const att = list.find((a) => a.filename === ref);
+      if (!att || !att.content) return null;
+      const mime = /\.jpe?g$/i.test(ref) ? "image/jpeg" : /\.webp$/i.test(ref) ? "image/webp" : "image/png";
+      const url = await bytesToDataUrl(att.content, mime);
+      assetUrlCache.set(ref, url);
+      return url;
+    };
+
     const sourceIndex = state.sources.length;
     state.sources.push({ buffer: srcAtt.content.slice().buffer, pdfjsDoc: pristineDoc, libDoc: null, fileName });
     for (let i = 0; i < manifest.pages.length; i++) {
       const saved = manifest.pages[i];
+      const objs = saved.objects || [];
+      for (const o of objs) {
+        if (o.type === "image" && o.assetRef && !o.dataUrl) {
+          const url = await resolveAssetRef(o.assetRef);
+          if (url) o.dataUrl = url;
+          delete o.assetRef;
+        }
+      }
+      const wm = saved.watermark || null;
+      if (wm && wm.mode === "image" && wm.assetRef && !wm.dataUrl) {
+        const url = await resolveAssetRef(wm.assetRef);
+        if (url) wm.dataUrl = url;
+        delete wm.assetRef;
+      }
       const pdfjsPage = await pristineDoc.getPage(i + 1);
       const entry = {
         sourceIndex, pageIndexInSource: i, pdfjsPage,
         baseRotation: saved.baseRotation || 0, userDelta: saved.userDelta || 0,
-        objects: saved.objects || [], watermark: saved.watermark || null, history: [],
+        objects: objs, watermark: wm, history: [],
         cropX: saved.cropX, cropY: saved.cropY, cropW: saved.cropW, cropH: saved.cropH,
       };
       state.pages.push(entry);
