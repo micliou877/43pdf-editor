@@ -308,7 +308,7 @@ async function appendFile(file, isFirst) {
   try {
     const buffer = await file.arrayBuffer();
     const pdfjsDoc = await pdfjsLib.getDocument({ data: buffer.slice(0) }).promise;
-    const restored = await tryRestoreEditableBackup(pdfjsDoc, file.name, isFirst);
+    const restored = await tryRestoreEditableBackup(pdfjsDoc, file.name, isFirst, buffer);
 
     if (!restored) {
       const sourceIndex = state.sources.length;
@@ -5739,26 +5739,39 @@ async function drawPageLayersSlim(outDoc, pdfPage, entry, boxX, boxY, boxW, boxH
   // 3. 頁碼（最上層，只切頂部或底部細條，不用畫整頁）
   if (state.pageNumberConfig) {
     const cfg = state.pageNumberConfig;
-    const isTop = (cfg.position || "bottom-center").startsWith("top");
-    const stripH = Math.min(boxH, Math.max(64, (cfg.fontSize || 12) * 2.5 + 40));
-    const stripY = isTop ? 0 : boxH - stripH;
-    const c = document.createElement("canvas");
-    c.width = Math.max(1, Math.round(boxW * expScale));
-    c.height = Math.max(1, Math.round(stripH * expScale));
-    const ctx = c.getContext("2d");
-    ctx.save();
-    ctx.translate(0, -stripY * expScale);
-    drawPageNumberObj(ctx, cfg, expScale, boxW * expScale, boxH * expScale, entry);
-    ctx.restore();
-    const bytes = await dataUrlToBytes(c.toDataURL("image/png"));
-    const png = await outDoc.embedPng(bytes);
-    pdfPage.drawImage(png, {
-      x: boxX,
-      y: boxY + (boxH - stripY - stripH),
-      width: boxW,
-      height: stripH,
-    });
+    const globalIdx = state.pages.indexOf(entry);
+    if (globalIdx >= 0 && !(cfg.skipFirst && globalIdx === 0)) {
+      const isTop = (cfg.position || "bottom-center").startsWith("top");
+      const stripH = Math.min(boxH, Math.max(64, (cfg.fontSize || 12) * 2.5 + 40));
+      const stripY = isTop ? 0 : boxH - stripH;
+      const c = document.createElement("canvas");
+      c.width = Math.max(1, Math.round(boxW * expScale));
+      c.height = Math.max(1, Math.round(stripH * expScale));
+      const ctx = c.getContext("2d");
+      ctx.save();
+      ctx.translate(0, -stripY * expScale);
+      drawPageNumberObj(ctx, cfg, expScale, boxW * expScale, boxH * expScale, entry);
+      ctx.restore();
+      const bytes = await dataUrlToBytes(c.toDataURL("image/png"));
+      const png = await outDoc.embedPng(bytes);
+      pdfPage.drawImage(png, {
+        x: boxX,
+        y: boxY + (boxH - stripY - stripH),
+        width: boxW,
+        height: stripH,
+      });
+    }
   }
+}
+
+function pageHasFlattenedOverlay(entry) {
+  if (entry.objects && entry.objects.some((o) => !o._editing)) return true;
+  if (entry.watermark) return true;
+  if (state.pageNumberConfig) {
+    const globalIdx = state.pages.indexOf(entry);
+    if (globalIdx >= 0 && !(state.pageNumberConfig.skipFirst && globalIdx === 0)) return true;
+  }
+  return false;
 }
 
 async function exportPages(pageEntries, fileName, opts) {
@@ -5769,7 +5782,8 @@ async function exportPages(pageEntries, fileName, opts) {
   try {
     const outDoc = await PDFDocument.create();
     const imageCache = new Map(); // 跨頁共用相同圖片的 PDF XObject
-    for (const entry of pageEntries) {
+    for (let pageIdx = 0; pageIdx < pageEntries.length; pageIdx++) {
+      const entry = pageEntries[pageIdx];
       ensureCropDefaults(entry);
       const totalRotation = (((entry.baseRotation + entry.userDelta) % 360) + 360) % 360;
       const cropped = isCropped(entry);
@@ -5818,7 +5832,7 @@ async function exportPages(pageEntries, fileName, opts) {
         copied.setCropBox(boxX, boxY, boxW, boxH);
       }
 
-      if ((entry.objects && entry.objects.length) || entry.watermark || state.pageNumberConfig) {
+      if (pageHasFlattenedOverlay(entry)) {
         await ensureImagesLoaded(entry);
         await drawPageLayersSlim(outDoc, copied, entry, boxX, boxY, boxW, boxH, expScale, imageCache);
       }
@@ -5830,10 +5844,12 @@ async function exportPages(pageEntries, fileName, opts) {
           mimeType: "application/json",
           description: "43PDF 編輯器內部資料，用這個編輯器重新開啟時會用來還原成可編輯的物件；其他 PDF 軟體可以忽略，不影響正常開啟與列印。",
         });
-        await outDoc.attach(backup.srcBytes, EDITABLE_SRC_NAME, {
-          mimeType: "application/pdf",
-          description: "43PDF 編輯器內部資料：未加註的原始頁面內容。",
-        });
+        if (backup.srcBytes) {
+          await outDoc.attach(backup.srcBytes, EDITABLE_SRC_NAME, {
+            mimeType: "application/pdf",
+            description: "43PDF 編輯器內部資料：僅包含有標註或裁切過之頁面的未加註原始內容（未修改頁面直接共用主檔）。",
+          });
+        }
         for (const asset of backup.assets) {
           await outDoc.attach(asset.bytes, asset.filename, {
             mimeType: asset.mimeType,
@@ -5862,11 +5878,15 @@ async function exportPages(pageEntries, fileName, opts) {
 const EDITABLE_DATA_NAME = "43pdf-editor-data.json";
 const EDITABLE_SRC_NAME = "43pdf-editor-original.pdf";
 
-// v2 備份格式：相同圖片只存一份二進位附件（不重複塞 Base64 進 JSON），向量裁切頁面也直接沿用原始 PDF 向量頁
+// v3 稀疏備份格式：
+// 1. 沒加標註／浮水印／頁碼、也沒裁切的頁面直接共用主 PDF 頁面（useMainPage: true），不再重複存第二份原檔！
+// 2. 只有真正修改過的頁面才存一份乾淨原頁進 43pdf-editor-original.pdf（srcPageIndex）。
+// 3. 相同圖片跨頁只存一份二進位附件（assetRef），不重複塞 Base64 進 JSON。
 async function buildEditableBackup(pageEntries, expScale, vectorCrop) {
   const backupScale = expScale || EXPORT_SCALE;
   const keepVectorCrop = vectorCrop != null ? vectorCrop : true;
   const srcDoc = await PDFDocument.create();
+  let srcPageCount = 0;
   const pages = [];
   const assetByDataUrl = new Map();
   const assets = [];
@@ -5883,7 +5903,23 @@ async function buildEditableBackup(pageEntries, expScale, vectorCrop) {
     return filename;
   };
 
-  for (const entry of pageEntries) {
+  for (let i = 0; i < pageEntries.length; i++) {
+    const entry = pageEntries[i];
+    ensureCropDefaults(entry);
+    const cropped = isCropped(entry);
+    const hasOverlay = pageHasFlattenedOverlay(entry);
+
+    if (!hasOverlay && !cropped) {
+      // 未修改頁面：主 PDF 裡這一頁已經是乾淨原圖（含目前旋轉角度），直接參照主檔即可，0 位元組備份開銷！
+      const totalRotation = (((entry.baseRotation + entry.userDelta) % 360) + 360) % 360;
+      pages.push({
+        useMainPage: true,
+        objects: [], watermark: null,
+        baseRotation: totalRotation, userDelta: 0,
+      });
+      continue;
+    }
+
     const cleanedObjs = cleanObjects(entry.objects);
     for (const o of cleanedObjs) {
       if (o.type === "image" && o.dataUrl) {
@@ -5897,7 +5933,8 @@ async function buildEditableBackup(pageEntries, expScale, vectorCrop) {
       if (ref) { wmCopy.assetRef = ref; delete wmCopy.dataUrl; }
     }
 
-    if (isCropped(entry) && !keepVectorCrop) {
+    const srcPageIndex = srcPageCount++;
+    if (cropped && !keepVectorCrop) {
       const totalRotation = (((entry.baseRotation + entry.userDelta) % 360) + 360) % 360;
       const cw = entry.cropW, ch = entry.cropH;
       const scale = backupScale * CSS_SCALE;
@@ -5917,6 +5954,7 @@ async function buildEditableBackup(pageEntries, expScale, vectorCrop) {
       const png = await srcDoc.embedPng(bytes);
       srcDoc.addPage([cw, ch]).drawImage(png, { x: 0, y: 0, width: cw, height: ch });
       pages.push({
+        srcPageIndex,
         objects: cleanedObjs, watermark: wmCopy,
         baseRotation: 0, userDelta: totalRotation,
         cropX: 0, cropY: 0, cropW: cw, cropH: ch,
@@ -5926,19 +5964,20 @@ async function buildEditableBackup(pageEntries, expScale, vectorCrop) {
       const [copied] = await srcDoc.copyPages(libDoc, [entry.pageIndexInSource]);
       srcDoc.addPage(copied);
       pages.push({
+        srcPageIndex,
         objects: cleanedObjs, watermark: wmCopy,
         baseRotation: entry.baseRotation, userDelta: entry.userDelta,
         cropX: entry.cropX, cropY: entry.cropY, cropW: entry.cropW, cropH: entry.cropH,
       });
     }
   }
-  const srcBytes = await srcDoc.save();
-  const manifest = { app: "43pdf-editor", version: 2, pageNumberConfig: state.pageNumberConfig, pages };
+  const srcBytes = srcPageCount > 0 ? await srcDoc.save() : null;
+  const manifest = { app: "43pdf-editor", version: 3, pageNumberConfig: state.pageNumberConfig, pages };
   return { manifest, srcBytes, assets };
 }
 
-// 檢查剛讀進來的 PDF 裡有沒有藏著我們自己的備份資料（同時相容 v1 內嵌 Base64 與 v2 去重圖片附件）
-async function tryRestoreEditableBackup(pdfjsDoc, fileName, isFirst) {
+// 檢查剛讀進來的 PDF 裡有沒有藏著我們自己的備份資料（完整相容 v1 內嵌 Base64、v2 全頁去重、v3 稀疏僅存修改頁）
+async function tryRestoreEditableBackup(pdfjsDoc, fileName, isFirst, mainBuffer) {
   let attachments;
   try {
     attachments = await pdfjsDoc.getAttachments();
@@ -5949,14 +5988,30 @@ async function tryRestoreEditableBackup(pdfjsDoc, fileName, isFirst) {
   const list = Object.values(attachments);
   const dataAtt = list.find((a) => a.filename === EDITABLE_DATA_NAME);
   const srcAtt = list.find((a) => a.filename === EDITABLE_SRC_NAME);
-  if (!dataAtt || !srcAtt) return false;
+  if (!dataAtt) return false;
   try {
     const manifest = JSON.parse(new TextDecoder().decode(dataAtt.content));
     if (!manifest || manifest.app !== "43pdf-editor" || !Array.isArray(manifest.pages)) return false;
-    const pristineDoc = await pdfjsLib.getDocument({ data: srcAtt.content.slice() }).promise;
-    if (pristineDoc.numPages !== manifest.pages.length) return false; // 資料對不上，保守起見當作沒有備份
 
-    // 還原 v2 獨立二進位圖片附件（每個附件只轉一次 dataUrl，多頁共用）
+    const needsMain = manifest.pages.some((p) => p.useMainPage);
+    const needsPristine = manifest.pages.some((p) => !p.useMainPage);
+    if (needsMain && (!mainBuffer || pdfjsDoc.numPages !== manifest.pages.length)) return false;
+    if (needsPristine && !srcAtt) return false;
+
+    let pristineDoc = null;
+    if (needsPristine) {
+      pristineDoc = await pdfjsLib.getDocument({ data: srcAtt.content.slice() }).promise;
+      if ((manifest.version || 1) < 3 && pristineDoc.numPages !== manifest.pages.length) return false;
+      for (let i = 0; i < manifest.pages.length; i++) {
+        const saved = manifest.pages[i];
+        if (!saved.useMainPage) {
+          const srcIdx = saved.srcPageIndex != null ? saved.srcPageIndex : i;
+          if (srcIdx < 0 || srcIdx >= pristineDoc.numPages) return false;
+        }
+      }
+    }
+
+    // 還原 v2／v3 獨立二進位圖片附件（每個附件只轉一次 dataUrl，多頁共用）
     const assetUrlCache = new Map();
     const resolveAssetRef = async (ref) => {
       if (!ref) return null;
@@ -5969,8 +6024,17 @@ async function tryRestoreEditableBackup(pdfjsDoc, fileName, isFirst) {
       return url;
     };
 
-    const sourceIndex = state.sources.length;
-    state.sources.push({ buffer: srcAtt.content.slice().buffer, pdfjsDoc: pristineDoc, libDoc: null, fileName });
+    let mainSourceIndex = -1;
+    if (needsMain) {
+      mainSourceIndex = state.sources.length;
+      state.sources.push({ buffer: mainBuffer, pdfjsDoc, libDoc: null, fileName });
+    }
+    let pristineSourceIndex = -1;
+    if (needsPristine) {
+      pristineSourceIndex = state.sources.length;
+      state.sources.push({ buffer: srcAtt.content.slice().buffer, pdfjsDoc: pristineDoc, libDoc: null, fileName });
+    }
+
     for (let i = 0; i < manifest.pages.length; i++) {
       const saved = manifest.pages[i];
       const objs = saved.objects || [];
@@ -5987,10 +6051,22 @@ async function tryRestoreEditableBackup(pdfjsDoc, fileName, isFirst) {
         if (url) wm.dataUrl = url;
         delete wm.assetRef;
       }
-      const pdfjsPage = await pristineDoc.getPage(i + 1);
+
+      let sourceIndex, pageIndexInSource, pdfjsPage;
+      if (saved.useMainPage) {
+        sourceIndex = mainSourceIndex;
+        pageIndexInSource = i;
+        pdfjsPage = await pdfjsDoc.getPage(i + 1);
+      } else {
+        sourceIndex = pristineSourceIndex;
+        pageIndexInSource = saved.srcPageIndex != null ? saved.srcPageIndex : i;
+        pdfjsPage = await pristineDoc.getPage(pageIndexInSource + 1);
+      }
+
       const entry = {
-        sourceIndex, pageIndexInSource: i, pdfjsPage,
-        baseRotation: saved.baseRotation || 0, userDelta: saved.userDelta || 0,
+        sourceIndex, pageIndexInSource, pdfjsPage,
+        baseRotation: saved.useMainPage ? (pdfjsPage.rotate || 0) : (saved.baseRotation || 0),
+        userDelta: saved.userDelta || 0,
         objects: objs, watermark: wm, history: [],
         cropX: saved.cropX, cropY: saved.cropY, cropW: saved.cropW, cropH: saved.cropH,
       };
