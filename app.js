@@ -8,19 +8,30 @@ pdfjsLib.GlobalWorkerOptions.workerSrc =
 
 const { PDFDocument, degrees } = PDFLib;
 
-const CSS_SCALE = 1.0;      // 100% 縮放時，1 PDF point = 1 CSS px
-const BACKING_DPR = 1.5;    // 畫面用的實際像素密度（清晰度）
-const MAX_BASE_CANVAS_DIM = 3000;    // 單頁底圖長邊像素上限，高倍縮放仍清晰但不爆 GPU 記憶體
-const MAX_OVERLAY_CANVAS_DIM = 3200; // 含暫放區之標註畫布長邊上限，避免高倍縮放時單頁吃掉上百 MB
+const CSS_SCALE = 1.0;               // 100% 縮放時，1 PDF point = 1 CSS px
+const MIN_RENDER_DPR = 2.0;          // 即使一般螢幕也至少以 2x 超取樣繪製，細線與中文字保持銳利
+const MAX_RENDER_DPR = 3.0;          // 高分屏上限（跟隨 window.devicePixelRatio）
+const MAX_BASE_CANVAS_DIM = 6144;    // 單頁底圖長邊上限（A3／A1 大圖紙放大時仍維持高清晰度）
+const MAX_OVERLAY_CANVAS_DIM = 6144; // 標註畫布長邊上限（含暫放區放大至 200%+ 不致降到 1x 以下）
+const MAX_CANVAS_PIXELS = 24000000;  // 單張畫布總像素安全上限（~24MP，防極端尺寸爆瀏覽器上限）
 
+function getTargetDpr() {
+  return Math.min(MAX_RENDER_DPR, Math.max(MIN_RENDER_DPR, window.devicePixelRatio || 1));
+}
 function getBaseDpr(w, h) {
-  return Math.min(BACKING_DPR, MAX_BASE_CANVAS_DIM / Math.max(1, w, h));
+  const target = getTargetDpr();
+  const bySide = MAX_BASE_CANVAS_DIM / Math.max(1, w, h);
+  const byArea = Math.sqrt(MAX_CANVAS_PIXELS / Math.max(1, w * h));
+  return Math.min(target, bySide, byArea);
 }
 function getOverlayDpr(ow, oh) {
-  return Math.min(BACKING_DPR, MAX_OVERLAY_CANVAS_DIM / Math.max(1, ow, oh));
+  const target = getTargetDpr();
+  const bySide = MAX_OVERLAY_CANVAS_DIM / Math.max(1, ow, oh);
+  const byArea = Math.sqrt(MAX_CANVAS_PIXELS / Math.max(1, ow * oh));
+  return Math.min(target, bySide, byArea);
 }
 function getOverlayScale(entry) {
-  return (entry._overlayDpr || BACKING_DPR) * (entry._renderedZoom || state.zoom);
+  return (entry._overlayDpr || getTargetDpr()) * (entry._renderedZoom || state.zoom);
 }
 // 頁面四周多留一圈「暫放區」，可以把物件拖出頁面範圍外暫時擺放（例如表格內容被頁面
 // 邊緣裁掉時，先把備註文字放在旁邊）；這塊區域只存在於畫面上，匯出 PDF 時不會印出來。
@@ -448,8 +459,12 @@ async function renderPage(entry, zoom, opts) {
   base.style.width = w + "px";
   base.style.height = h + "px";
   const ctx = base.getContext("2d");
-  ctx.setTransform(baseDpr, 0, 0, baseDpr, 0, 0);
-  const task = entry.pdfjsPage.render({ canvasContext: ctx, viewport });
+  // 使用 PDF.js 標準 transform 參數傳遞高倍率矩陣，避免內嵌圖面與建築細線被 PDF.js 誤判為低解析度而降採樣
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.fillStyle = "#ffffff";
+  ctx.fillRect(0, 0, base.width, base.height);
+  const transform = baseDpr !== 1 ? [baseDpr, 0, 0, baseDpr, 0, 0] : null;
+  const task = entry.pdfjsPage.render({ canvasContext: ctx, viewport, transform });
   entry._pdfRenderTask = task;
   try {
     await task.promise;
@@ -1624,9 +1639,30 @@ async function ensureVisiblePagesRendered() {
           await ensureTextLayerRendered(entry);
         }
       }
+      releaseDistantPageCanvases(visIndices);
     }
   } finally {
     visibleRenderRunning = false;
+  }
+}
+
+// 頁數較多時，自動釋放距離目前可視區域過遠（超過 ±8 頁）的主畫面高解析度畫布，
+// 確保提高清晰度至 2x~3x 後長時間捲動大檔案也不會累積爆記憶體（縮圖獨立保留不受影響）。
+function releaseDistantPageCanvases(visIndices) {
+  if (state.pages.length <= 16 || !visIndices.length) return;
+  const minKeep = Math.min(...visIndices) - 8;
+  const maxKeep = Math.max(...visIndices) + 8;
+  const activeSelEntry = state.selected ? state.selected.entry : null;
+  for (let i = 0; i < state.pages.length; i++) {
+    if (i >= minKeep && i <= maxKeep) continue;
+    const p = state.pages[i];
+    if (!p || !p._rendered || p === activeSelEntry || p._pdfRenderTask) continue;
+    if (p.baseCanvasEl) { p.baseCanvasEl.width = 0; p.baseCanvasEl.height = 0; }
+    if (p.overlayCanvasEl) { p.overlayCanvasEl.width = 0; p.overlayCanvasEl.height = 0; }
+    if (p.textLayerEl) p.textLayerEl.innerHTML = "";
+    p._rendered = false;
+    p._renderedZoom = null;
+    p._textLayerZoom = null;
   }
 }
 
@@ -2256,11 +2292,15 @@ function drawImageObject(ctx, obj, scale, entry) {
   if (!obj._img.complete || !obj._img.naturalWidth) return;
   const crop = obj.crop || { x: 0, y: 0, w: 1, h: 1 };
   const natW = obj._img.naturalWidth, natH = obj._img.naturalHeight;
+  ctx.save();
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = "high";
   ctx.drawImage(
     obj._img,
     crop.x * natW, crop.y * natH, crop.w * natW, crop.h * natH,
     obj.x * scale, obj.y * scale, obj.w * scale, obj.h * scale
   );
+  ctx.restore();
   if (obj.border && obj.border.enabled) {
     ctx.save();
     ctx.strokeStyle = obj.border.color;
@@ -3629,6 +3669,7 @@ function finishInteraction() {
       // 不用再手動點一次瀏覽鈕（索引符號也走這個分支，一併套用）。
       setSelected({ entry: it.entry, objs: [it.obj] });
       setTool("pan");
+      redraw(it.entry);
       return;
     }
   } else if (it.mode === "crop") {
@@ -3953,6 +3994,7 @@ function openObjectTextEditor(entry, obj, opts) {
         // 不用再手動點一次瀏覽鈕才能調整位置／大小。
         setSelected({ entry, objs: [obj] });
         setTool("pan");
+        redraw(entry);
         return;
       }
     }
