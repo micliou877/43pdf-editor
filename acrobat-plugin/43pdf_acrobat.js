@@ -4,7 +4,7 @@ var P43 = (function () {
     return P43;
   }
 
-  var PLUGIN_VER = "1.0.0";
+  var PLUGIN_VER = "1.1.0";
   var MENU_ROOT = "P43_Root";
 
   
@@ -280,6 +280,65 @@ var P43 = (function () {
 
   function makeUniqueId(prefix) {
     return prefix + "_" + (new Date().getTime()) + "_" + Math.floor(Math.random() * 10000);
+  }
+
+  function joinAcroPath(dirPath, fileName) {
+    if (!dirPath) return fileName;
+    return (dirPath.charAt(dirPath.length - 1) === "/") ? (dirPath + fileName) : (dirPath + "/" + fileName);
+  }
+
+  
+  function getGroupRootName(doc, annot) {
+    var cur = annot;
+    var guard = 0;
+    while (cur && cur.inReplyTo && guard < 10) {
+      var p = null;
+      try { p = doc.getAnnot(cur.page, cur.inReplyTo); } catch (e) {}
+      if (!p) break;
+      cur = p;
+      guard++;
+    }
+    return cur ? cur.name : annot.name;
+  }
+
+  function getGroupRootAnnot(doc, annot) {
+    var cur = annot;
+    var guard = 0;
+    while (cur && cur.inReplyTo && guard < 10) {
+      var p = null;
+      try { p = doc.getAnnot(cur.page, cur.inReplyTo); } catch (e) {}
+      if (!p) break;
+      cur = p;
+      guard++;
+    }
+    return cur || annot;
+  }
+
+  function bindToGroup(annot, parentName) {
+    if (!annot || !parentName || annot.name === parentName) return;
+    try {
+      annot.inReplyTo = parentName;
+      annot.replyType = "Group";
+    } catch (e) {}
+  }
+
+  function findGroupChildByPrefix(doc, pageNum, rootName, prefix) {
+    var annots = doc.getAnnots({ nPage: pageNum });
+    if (!annots) return null;
+    for (var i = 0; i < annots.length; i++) {
+      var a = annots[i];
+      if (a.inReplyTo === rootName && a.name && a.name.indexOf(prefix) === 0) {
+        return a;
+      }
+    }
+    return null;
+  }
+
+  function parseImgFieldMeta(field) {
+    if (!field || !field.userName) return null;
+    var m = String(field.userName).match(/^43PDF_IMG\|id=([^|]+)\|w=([^|]+)\|h=([^|]+)/);
+    if (!m) return null;
+    return { id: m[1], w: parseFloat(m[2]) || 180, h: parseFloat(m[3]) || 135 };
   }
 
   
@@ -659,7 +718,7 @@ var P43 = (function () {
       var dia = Math.max(40, Math.min(state.shape.widthPt, state.shape.heightPt));
       var rectIdx = getPageCenterRect(doc, pageNum, dia, dia);
       var nrIdx = normalizeRect(rectIdx);
-      doc.addAnnot({
+      var idxCircle = doc.addAnnot({
         page: pageNum,
         type: "Circle",
         name: makeUniqueId("43PDF_IDX"),
@@ -672,7 +731,7 @@ var P43 = (function () {
       });
       
       var midY = (nrIdx[1] + nrIdx[3]) / 2;
-      doc.addAnnot({
+      var idxLine = doc.addAnnot({
         page: pageNum,
         type: "Line",
         name: makeUniqueId("43PDF_IDXL"),
@@ -682,8 +741,10 @@ var P43 = (function () {
         width: Math.max(1, state.shape.strokeWidth * 0.8),
         opacity: opacity
       });
+      bindToGroup(idxLine, idxCircle.name);
       if (labelTrim.length > 0) {
-        addCenteredLabelOnRect(doc, pageNum, nrIdx, state.shape.labelText, state.shape.fontSize, state.shape.textColor, true);
+        var idxTxt = addCenteredLabelOnRect(doc, pageNum, nrIdx, state.shape.labelText, state.shape.fontSize, state.shape.textColor, true);
+        bindToGroup(idxTxt, idxCircle.name);
       }
       return;
     }
@@ -693,7 +754,7 @@ var P43 = (function () {
 
     if (kind === "line" || kind === "arrow") {
       var midLineY = (nr[1] + nr[3]) / 2;
-      doc.addAnnot({
+      var lineAnnot = doc.addAnnot({
         page: pageNum,
         type: "Line",
         name: makeUniqueId("43PDF_LINE"),
@@ -706,7 +767,8 @@ var P43 = (function () {
         arrowEnd: (kind === "arrow") ? "OpenArrow" : "None"
       });
       if (labelTrim.length > 0) {
-        addCenteredLabelOnRect(doc, pageNum, [nr[0], midLineY + 4, nr[2], midLineY + 34], state.shape.labelText, state.shape.fontSize, state.shape.textColor, false);
+        var lineTxt = addCenteredLabelOnRect(doc, pageNum, [nr[0], midLineY + 4, nr[2], midLineY + 34], state.shape.labelText, state.shape.fontSize, state.shape.textColor, false);
+        bindToGroup(lineTxt, lineAnnot.name);
       }
       return;
     }
@@ -745,10 +807,11 @@ var P43 = (function () {
       props.borderEffectStyle = "C";
       props.borderEffectIntensity = 2;
     }
-    doc.addAnnot(props);
+    var shpAnnot = doc.addAnnot(props);
 
     if (labelTrim.length > 0) {
-      addCenteredLabelOnRect(doc, pageNum, nr, state.shape.labelText, state.shape.fontSize, state.shape.textColor, false);
+      var shpTxt = addCenteredLabelOnRect(doc, pageNum, nr, state.shape.labelText, state.shape.fontSize, state.shape.textColor, false);
+      bindToGroup(shpTxt, shpAnnot.name);
     }
   }
 
@@ -760,15 +823,16 @@ var P43 = (function () {
       app.alert("\u8acb\u5148\u5728\u9801\u9762\u4e0a\u9ede\u9078\u4e00\u500b\u5716\u6848\uff08\u77e9\u5f62\u3001\u5713\u5f62\u3001\u96f2\u578b\u7dda\u7b49\uff09\uff0c\u518d\u57f7\u884c\u300c\u5716\u6848\u5167\u6253\u5b57\u300d\u3002", 1, 0, "43PDF \u5de5\u5177");
       return;
     }
-    var target = sel[0];
+    var root = getGroupRootAnnot(doc, sel[0]);
     var txt = app.response({
-      cQuestion: "\u8acb\u8f38\u5165\u8981\u7f6e\u4e2d\u653e\u9032\u9078\u53d6\u5716\u6848\u5167\u7684\u6587\u5b57\uff1a",
+      cQuestion: "\u8acb\u8f38\u5165\u8981\u7f6e\u4e2d\u653e\u9032\u9078\u53d6\u5716\u6848\u5167\u7684\u6587\u5b57\uff08\u6703\u81ea\u52d5\u8207\u5716\u6848\u7fa4\u7d44\u7d81\u5b9a\uff0c\u62d6\u66f3\u6642\u4e00\u8d77\u79fb\u52d5\uff09\uff1a",
       cTitle: "43PDF \u5716\u6848\u6253\u5b57",
       cDefault: state.shape.labelText || ""
     });
     if (txt === null || txt === "") return;
     state.shape.labelText = txt;
-    addCenteredLabelOnRect(doc, target.page, target.rect, txt, state.shape.fontSize, state.shape.textColor, false);
+    var txtAnnot = addCenteredLabelOnRect(doc, root.page, root.rect, txt, state.shape.fontSize, state.shape.textColor, false);
+    bindToGroup(txtAnnot, root.name);
   }
 
   function cmdStyleSelectedShape() {
@@ -1026,35 +1090,133 @@ var P43 = (function () {
   }
 
   
-  var trustedImportImage = app.trustedFunction(function (doc, opts) {
+  var trustedImportImage = app.trustedFunction(function (doc, opts, dateStr) {
     app.beginPriv();
+    var tmpDoc = null;
     try {
-      var iconName = makeUniqueId("P43Icon");
-      
-      var rc = doc.importIcon(iconName);
-      if (rc !== 0) {
-        return { ok: false, canceled: (rc === -1), code: rc };
-      }
-      var iconObj = doc.getIcon(iconName);
+      var imgId = String(new Date().getTime()) + "_" + Math.floor(Math.random() * 1000);
       var pageNum = doc.pageNum;
-      var rect = getPageCenterRect(doc, pageNum, opts.targetW, opts.targetH);
+      var rot = doc.getPageRotation(pageNum) % 360;
+      var w = opts.targetW;
+      var h = opts.targetH;
+      var iconName = makeUniqueId("P43Icon");
+      var fusedDate = false;
+      var savedClean = false;
+
+      
+      try {
+        var userRoot = app.getPath("user", "root");
+        var cleanPath = joinAcroPath(userRoot, "_43pdf_img_" + imgId + ".pdf");
+        var stampedPath = joinAcroPath(userRoot, "_43pdf_img_" + imgId + "_d.pdf");
+
+        tmpDoc = app.newDoc(w, h);
+        var rc = tmpDoc.importIcon("src");
+        if (rc !== 0) {
+          tmpDoc.closeDoc(true);
+          tmpDoc = null;
+          return { ok: false, canceled: (rc === -1), code: rc };
+        }
+        var tf = tmpDoc.addField("bg", "button", 0, [0, 0, w, h]);
+        tf.buttonPosition = position.iconOnly;
+        tf.buttonSetIcon(tmpDoc.getIcon("src"));
+        tf.buttonScaleWhen = scaleWhen.always;
+        tf.buttonScaleHow = scaleHow.proportional;
+        tf.fillColor = color.transparent;
+        tf.strokeColor = color.transparent;
+        tf.lineWidth = 0;
+        tmpDoc.flattenPages();
+        tmpDoc.saveAs(cleanPath);
+        savedClean = true;
+
+        var importPath = cleanPath;
+        if (dateStr) {
+          addCameraDateStampOnRect(tmpDoc, 0, [0, 0, w, h], dateStr, "camorg", true, "black");
+          tmpDoc.flattenPages();
+          tmpDoc.saveAs(stampedPath);
+          importPath = stampedPath;
+          fusedDate = true;
+        }
+        tmpDoc.closeDoc(true);
+        tmpDoc = null;
+
+        var rcImp = doc.importIcon(iconName, importPath, 0);
+        if (rcImp !== 0) {
+          throw new Error("importIcon composite failed: " + rcImp);
+        }
+      } catch (compErr) {
+        if (tmpDoc) {
+          try { tmpDoc.closeDoc(true); } catch (eClose) {}
+          tmpDoc = null;
+        }
+        try { console.println("43PDF composite fallback: " + compErr); } catch (eLog) {}
+        var rcFallback = doc.importIcon(iconName);
+        if (rcFallback !== 0) {
+          return { ok: false, canceled: (rcFallback === -1), code: rcFallback };
+        }
+      }
+
+      var iconObj = doc.getIcon(iconName);
+      var rect = getPageCenterRect(doc, pageNum, w, h);
       var fieldName = makeUniqueId("43PDF_IMG");
       var f = doc.addField(fieldName, "button", pageNum, rect);
       f.buttonPosition = position.iconOnly;
       f.buttonSetIcon(iconObj);
       f.buttonScaleWhen = scaleWhen.always;
       f.buttonScaleHow = scaleHow.proportional;
+      f.rotation = rot;
       f.fillColor = color.transparent;
       f.strokeColor = opts.borderEnabled ? findColorRgb(opts.borderColor) : color.transparent;
       f.lineWidth = opts.borderEnabled ? opts.borderWidth : 0;
       f.borderStyle = border.s;
       f.highlight = highlight.n;
       f.display = display.visible;
-      f.userName = "43PDF \u532f\u5165\u5716\u7247";
+      f.userName = savedClean ? ("43PDF_IMG|id=" + imgId + "|w=" + w + "|h=" + h) : "43PDF \u532f\u5165\u5716\u7247";
       state.lastImageFieldName = fieldName;
       state.lastImagePage = pageNum;
-      return { ok: true, fieldName: fieldName, pageNum: pageNum, rect: f.rect };
+      return { ok: true, fieldName: fieldName, pageNum: pageNum, rect: f.rect, fusedDate: fusedDate };
     } finally {
+      if (tmpDoc) {
+        try { tmpDoc.closeDoc(true); } catch (eFin) {}
+      }
+      app.endPriv();
+    }
+  });
+
+  
+  var trustedUpdateFieldDateStamp = app.trustedFunction(function (doc, field, dateStr, textColorKey, bgEnabled, bgColorKey) {
+    app.beginPriv();
+    var tmpDoc = null;
+    try {
+      var meta = parseImgFieldMeta(field);
+      if (!meta) return false;
+      var userRoot = app.getPath("user", "root");
+      var cleanPath = joinAcroPath(userRoot, "_43pdf_img_" + meta.id + ".pdf");
+      var targetPath = cleanPath;
+
+      if (dateStr) {
+        var stampedPath = joinAcroPath(userRoot, "_43pdf_img_" + meta.id + "_d.pdf");
+        tmpDoc = app.openDoc({ cPath: cleanPath, bHidden: true });
+        var box = tmpDoc.getPageBox("Crop", 0);
+        addCameraDateStampOnRect(tmpDoc, 0, [box[0], box[3], box[2], box[1]], dateStr, textColorKey, bgEnabled, bgColorKey);
+        tmpDoc.flattenPages();
+        tmpDoc.saveAs(stampedPath);
+        tmpDoc.closeDoc(true);
+        tmpDoc = null;
+        targetPath = stampedPath;
+      }
+
+      var iconName = makeUniqueId("P43IconUpd");
+      var rc = doc.importIcon(iconName, targetPath, 0);
+      if (rc !== 0) return false;
+      field.buttonSetIcon(doc.getIcon(iconName));
+      return true;
+    } catch (err) {
+      try { console.println("43PDF updateFieldDateStamp err: " + err); } catch (e2) {}
+      return false;
+    } finally {
+      if (tmpDoc) {
+        try { tmpDoc.closeDoc(true); } catch (eFin) {}
+      }
       app.endPriv();
     }
   });
@@ -1073,7 +1235,7 @@ var P43 = (function () {
     return list;
   }
 
-  function addCameraDateStampOnRect(doc, pageNum, targetRect, dateStr, textColorKey, bgEnabled, bgColorKey) {
+  function addCameraDateStampOnRect(doc, pageNum, targetRect, dateStr, textColorKey, bgEnabled, bgColorKey, parentRootName) {
     var nr = normalizeRect(targetRect);
     var h = nr[3] - nr[1];
     var w = nr[2] - nr[0];
@@ -1095,7 +1257,15 @@ var P43 = (function () {
       dRect = [nr[0] + pad, nr[1] + pad, nr[0] + pad + boxW, nr[1] + pad + boxH];
     }
 
-    return doc.addAnnot({
+    
+    if (parentRootName) {
+      var oldDate = findGroupChildByPrefix(doc, pageNum, parentRootName, "43PDF_DATE_");
+      if (oldDate) {
+        try { oldDate.destroy(); } catch (eDel) {}
+      }
+    }
+
+    var props = {
       page: pageNum,
       type: "FreeText",
       name: makeUniqueId("43PDF_DATE"),
@@ -1115,7 +1285,16 @@ var P43 = (function () {
         fontWeight: 700,
         alignment: "left"
       }]
-    });
+    };
+    if (parentRootName) {
+      props.inReplyTo = parentRootName;
+      props.replyType = "Group";
+    }
+    var created = doc.addAnnot(props);
+    if (parentRootName) {
+      bindToGroup(created, parentRootName);
+    }
+    return created;
   }
 
   function cmdImportImage() {
@@ -1145,7 +1324,7 @@ var P43 = (function () {
         state.image.dateFormat = readPopupKey(r["dtFm"], DATE_FMT_ITEMS, "ad_slash");
       },
       description: {
-        name: "43PDF \u532f\u5165\u5716\u7247\uff08\u542b\u5916\u6846\u8207\u76f8\u6a5f\u65e5\u671f\u7ae0\uff09",
+        name: "43PDF \u532f\u5165\u5716\u7247\uff08\u5916\u6846\u8207\u65e5\u671f\u81ea\u52d5\u878d\u5408\u8ddf\u8457\u5716\u7247\u8d70\uff09",
         align_children: "align_fill",
         elements: [
           {
@@ -1167,7 +1346,7 @@ var P43 = (function () {
           },
           {
             type: "cluster",
-            name: "\u5716\u7247\u52a0\u5916\u6846",
+            name: "\u5716\u7247\u52a0\u5916\u6846\uff08\u5916\u6846\u5167\u5efa\u65bc\u5716\u7247\u672c\u8eab\uff0c\u62d6\u66f3\u7e2e\u653e\u81ea\u52d5\u540c\u6b65\uff09",
             align_children: "align_fill",
             elements: [
               {
@@ -1185,10 +1364,10 @@ var P43 = (function () {
           },
           {
             type: "cluster",
-            name: "\u76f8\u6a5f\u65e5\u671f\u7ae0\uff08\u5de6\u4e0b\u89d2\uff09",
+            name: "\u76f8\u6a5f\u65e5\u671f\u7ae0\uff08\u878d\u5408\u65bc\u7167\u7247\u5de6\u4e0b\u89d2\uff0c\u8ddf\u8457\u7167\u7247\u4e00\u8d77\u79fb\u52d5\u7e2e\u653e\uff09",
             align_children: "align_fill",
             elements: [
-              { type: "check_box", item_id: "dtEn", name: "\u532f\u5165\u6642\u9806\u4fbf\u5728\u7167\u7247\u5de6\u4e0b\u89d2\u6a19\u4e0a\u4eca\u5929\u65e5\u671f" },
+              { type: "check_box", item_id: "dtEn", name: "\u532f\u5165\u6642\u76f4\u63a5\u628a\u4eca\u5929\u65e5\u671f\u878d\u9032\u7167\u7247\u5de6\u4e0b\u89d2" },
               {
                 type: "view",
                 align_children: "align_row",
@@ -1206,19 +1385,22 @@ var P43 = (function () {
     };
 
     if (app.execDialog(dlg) !== "ok") return;
-    var res = trustedImportImage(doc, state.image);
+    var dStr = state.image.addDateStamp ? formatDateString(state.image.dateFormat, "") : "";
+    var res = trustedImportImage(doc, state.image, dStr);
     if (!res || !res.ok) {
       if (res && !res.canceled) {
         app.alert("\u532f\u5165\u5716\u7247\u5931\u6557\uff08\u4ee3\u78bc\uff1a" + res.code + "\uff09\u3002\u8acb\u78ba\u8a8d\u5716\u7247\u683c\u5f0f\u70ba JPG / PNG / PDF\u3002", 0, 0, "43PDF \u5de5\u5177");
       }
       return;
     }
-    if (state.image.addDateStamp) {
-      var dStr = formatDateString(state.image.dateFormat, "");
+    if (dStr && !res.fusedDate) {
       addCameraDateStampOnRect(doc, res.pageNum, res.rect, dStr, "camorg", true, "black");
     }
+    
+    safeExecMenuItem(["SelectObjectTool", "Forms:Tool:SelectObject"], null);
     app.alert(
-      "\u5716\u7247\u5df2\u532f\u5165\u672c\u9801\uff01\n\n\u5c0f\u6280\u5de7\uff1a\n\u2022 \u82e5\u8981\u79fb\u52d5\u6216\u7e2e\u653e\u532f\u5165\u7684\u5716\u7247\uff0c\u8acb\u958b\u555f Acrobat \u53f3\u5074\u300c\u6e96\u5099\u8868\u55ae\u300d\u6216\u6309\u300c\u7de8\u8f2f \u2192 \u9078\u53d6\u7269\u4ef6\u300d\u3002\n\u2022 \u6392\u597d\u7248\u5f8c\u53ef\u9ede\u300c43PDF \u5de5\u5177 \u2192 \u5e73\u9762\u5316\u5716\u7247\u8207\u8a3b\u89e3\u300d\u5c07\u5716\u7247\u56fa\u5b9a\u9032\u9801\u9762\u3002",
+      "\u5716\u7247\u5df2\u532f\u5165\u672c\u9801\uff01\uff08\u5916\u6846\u8207\u65e5\u671f\u5df2\u8207\u5716\u7247\u5408\u70ba\u4e00\u9ad4\uff0c\u79fb\u52d5\u7e2e\u653e\u6703\u81ea\u52d5\u540c\u6b65\uff09\n\n" +
+      "\u5c0f\u6280\u5de7\uff1a\n\u2022 \u76f4\u63a5\u7528\u300c\u9078\u53d6\u7269\u4ef6\u5de5\u5177\u300d\u6216\u53f3\u5074\u300c\u6e96\u5099\u8868\u55ae\u300d\u5373\u53ef\u62d6\u66f3\u8207\u7e2e\u653e\u5716\u7247\u3002\n\u2022 \u4e8b\u5f8c\u96a8\u6642\u53ef\u7528\u300c43PDF \u5de5\u5177 \u2192 \u4fee\u6539\u5916\u6846 / \u6a19\u65e5\u671f\u300d\u8abf\u6574\u6216\u79fb\u9664\u5916\u6846\u8207\u65e5\u671f\u3002",
       3, 0, "43PDF \u5de5\u5177"
     );
   }
@@ -1237,7 +1419,7 @@ var P43 = (function () {
     }
 
     var scopeItems = [];
-    if (hasSelAnnot) scopeItems.push({ key: "sel_annot", label: "\u76ee\u524d\u9078\u53d6\u7684\u8a3b\u89e3\uff0f\u5716\u7ae0\uff08" + sel.length + " \u500b\uff09" });
+    if (hasSelAnnot) scopeItems.push({ key: "sel_annot", label: "\u76ee\u524d\u9078\u53d6\u7684\u8a3b\u89e3\uff0f\u5716\u7ae0\uff08" + sel.length + " \u500b\uff0c\u81ea\u52d5\u7fa4\u7d44\u8ddf\u96a8\uff09" });
     if (imgs.length > 0) scopeItems.push({ key: "page_imgs", label: "\u672c\u9801\u5168\u90e8 43PDF \u532f\u5165\u5716\u7247\uff08" + imgs.length + " \u5f35\uff09" });
     if (state.lastImageFieldName && doc.getField(state.lastImageFieldName)) {
       scopeItems.push({ key: "last_img", label: "\u525b\u525b\u532f\u5165\u7684\u6700\u5f8c\u4e00\u5f35\u5716\u7247" });
@@ -1260,16 +1442,16 @@ var P43 = (function () {
         state.image.borderWidth = parseNumber(r["bdWd"], 2, 1, 10);
       },
       description: {
-        name: "43PDF \u5716\u7247\uff0f\u7269\u4ef6\u52a0\u5916\u6846\u8a2d\u5b9a",
+        name: "43PDF \u5716\u7247\uff0f\u5716\u7ae0\u52a0\u5916\u6846\uff08\u81ea\u52d5\u7d81\u5b9a\u8ddf\u96a8\u79fb\u52d5\uff09",
         align_children: "align_fill",
         elements: [
           { type: "static_text", name: "\u5957\u7528\u5c0d\u8c61\uff1a" },
-          { type: "popup", item_id: "scp", width: 290 },
+          { type: "popup", item_id: "scp", width: 320 },
           {
             type: "view",
             align_children: "align_row",
             elements: [
-              { type: "check_box", item_id: "bdEn", name: "\u986f\u793a\u5916\u6846" },
+              { type: "check_box", item_id: "bdEn", name: "\u986f\u793a\u5916\u6846\uff08\u53d6\u6d88\u52fe\u9078\uff1d\u79fb\u9664\u5916\u6846\uff09" },
               { type: "static_text", name: "\u6846\u8272\uff1a" },
               { type: "popup", item_id: "bdCl", width: 88 },
               { type: "static_text", name: "\u7c97\u7d30(pt)\uff1a" },
@@ -1300,25 +1482,42 @@ var P43 = (function () {
       }
     } else if (dlg.scope === "sel_annot" && hasSelAnnot) {
       
+      var handledRoots = {};
       for (var j = 0; j < sel.length; j++) {
-        var a = sel[j];
-        if (a.type === "Stamp") {
-          if (state.image.borderEnabled) {
-            doc.addAnnot({
-              page: a.page,
+        var root = getGroupRootAnnot(doc, sel[j]);
+        if (handledRoots[root.name]) continue;
+        handledRoots[root.name] = true;
+
+        if (root.type === "Stamp") {
+          var existingFrm = findGroupChildByPrefix(doc, root.page, root.name, "43PDF_FRM_");
+          if (!state.image.borderEnabled) {
+            if (existingFrm) {
+              try { existingFrm.destroy(); } catch (eDel) {}
+            }
+          } else if (existingFrm) {
+            existingFrm.rect = normalizeRect(root.rect);
+            existingFrm.strokeColor = rgb;
+            existingFrm.width = wd;
+            bindToGroup(existingFrm, root.name);
+          } else {
+            var frmAnnot = doc.addAnnot({
+              page: root.page,
               type: "Square",
               name: makeUniqueId("43PDF_FRM"),
               author: "43PDF",
-              rect: normalizeRect(a.rect),
+              rect: normalizeRect(root.rect),
               strokeColor: rgb,
               fillColor: color.transparent,
-              width: wd
+              width: wd,
+              inReplyTo: root.name,
+              replyType: "Group"
             });
+            bindToGroup(frmAnnot, root.name);
           }
         } else {
           try {
-            a.strokeColor = rgb;
-            a.width = wd;
+            root.strokeColor = rgb;
+            root.width = wd;
           } catch (e) {}
         }
       }
@@ -1351,8 +1550,9 @@ var P43 = (function () {
 
     var modeItems = [
       { key: "standalone",      label: "\u5728\u76ee\u524d\u9801\u9762\u65b0\u589e\u300c\u7368\u7acb\u65e5\u671f\u7ae0\u300d" },
-      { key: "camera_selected", label: "\u5728\u300c\u76ee\u524d\u9078\u53d6\u7684\u8a3b\u89e3\uff0f\u5716\u7ae0\u300d\u5de6\u4e0b\u89d2\u6a19\u76f8\u6a5f\u65e5\u671f" + (sel && sel.length ? ("\uff08\u5df2\u9078 " + sel.length + " \u500b\uff09") : "") },
-      { key: "camera_page_img", label: "\u5728\u300c\u672c\u9801\u5168\u90e8 43PDF \u532f\u5165\u5716\u7247\u300d\u5de6\u4e0b\u89d2\u6279\u6b21\u6a19\u76f8\u6a5f\u65e5\u671f\uff08" + imgs.length + " \u5f35\uff09" }
+      { key: "camera_selected", label: "\u5728\u300c\u9078\u53d6\u7684\u5716\u7ae0\uff0f\u8a3b\u89e3\u300d\u5de6\u4e0b\u89d2\u6a19\u76f8\u6a5f\u65e5\u671f\uff08\u81ea\u52d5\u7fa4\u7d44\u8ddf\u96a8\uff09" + (sel && sel.length ? ("\u3014\u5df2\u9078 " + sel.length + " \u500b\u3015") : "") },
+      { key: "camera_page_img", label: "\u5728\u300c\u672c\u9801 43PDF \u532f\u5165\u5716\u7247\u300d\u5de6\u4e0b\u89d2\u878d\u5408\u76f8\u6a5f\u65e5\u671f\uff08\u8ddf\u96a8\u7e2e\u653e\uff09\u3014" + imgs.length + " \u5f35\u3015" },
+      { key: "remove_date",     label: "\u79fb\u9664\u300c\u9078\u53d6\u5716\u7ae0\u7fa4\u7d44\u300d\u6216\u300c\u672c\u9801 43PDF \u5716\u7247\u300d\u7684\u76f8\u6a5f\u65e5\u671f\u7ae0" }
     ];
     var initMode = (sel && sel.length > 0) ? "camera_selected" : (imgs.length > 0 ? "camera_page_img" : "standalone");
 
@@ -1383,11 +1583,11 @@ var P43 = (function () {
         state.dateStamp.borderColor = readPopupKey(r["bdCl"], COLORS, "red");
       },
       description: {
-        name: "43PDF \u6a19\u65e5\u671f\u529f\u80fd\uff08\u76f8\u6a5f\u65e5\u671f\u7ae0\uff0f\u5831\u50f9\u55ae\u65e5\u671f\uff09",
+        name: "43PDF \u6a19\u65e5\u671f\u529f\u80fd\uff08\u65e5\u671f\u81ea\u52d5\u8ddf\u96a8\u5716\u7247\uff0f\u5716\u7ae0\uff09",
         align_children: "align_fill",
         elements: [
           { type: "static_text", name: "\u6a19\u8a3b\u6a21\u5f0f\uff1a" },
-          { type: "popup", item_id: "dMod", width: 360 },
+          { type: "popup", item_id: "dMod", width: 390 },
           {
             type: "cluster",
             name: "\u65e5\u671f\u5167\u5bb9\u8207\u683c\u5f0f",
@@ -1447,13 +1647,46 @@ var P43 = (function () {
     if (app.execDialog(dlg) !== "ok") return;
     var dateStr = formatDateString(state.dateStamp.format, state.dateStamp.customDate);
 
+    if (state.dateStamp.mode === "remove_date") {
+      var removedCnt = 0;
+      if (sel && sel.length > 0) {
+        var seenRm = {};
+        for (var r1 = 0; r1 < sel.length; r1++) {
+          var rt = getGroupRootAnnot(doc, sel[r1]);
+          if (seenRm[rt.name]) continue;
+          seenRm[rt.name] = true;
+          var oldD = findGroupChildByPrefix(doc, rt.page, rt.name, "43PDF_DATE_");
+          if (oldD) {
+            try { oldD.destroy(); removedCnt++; } catch (eR) {}
+          }
+        }
+      }
+      if (imgs.length > 0 && removedCnt === 0) {
+        for (var r2 = 0; r2 < imgs.length; r2++) {
+          if (trustedUpdateFieldDateStamp(doc, imgs[r2], "", "camorg", true, "black")) {
+            removedCnt++;
+          }
+        }
+      }
+      app.alert(removedCnt > 0 ? ("\u5df2\u79fb\u9664 " + removedCnt + " \u500b\u76f8\u6a5f\u65e5\u671f\u7ae0\u3002") : "\u627e\u4e0d\u5230\u53ef\u79fb\u9664\u7684 43PDF \u76f8\u6a5f\u65e5\u671f\u7ae0\u3002", 3, 0, "43PDF \u5de5\u5177");
+      return;
+    }
+
     if (state.dateStamp.mode === "camera_selected") {
       if (!sel || sel.length === 0) {
         app.alert("\u76ee\u524d\u6c92\u6709\u9078\u53d6\u4efb\u4f55\u8a3b\u89e3\u6216\u5716\u7ae0\uff0c\u8acb\u5148\u9ede\u9078\u5716\u7247\uff0f\u5716\u7ae0\u518d\u57f7\u884c\u3002", 1, 0, "43PDF \u5de5\u5177");
         return;
       }
+      var seenDates = {};
       for (var i = 0; i < sel.length; i++) {
-        addCameraDateStampOnRect(doc, sel[i].page, sel[i].rect, dateStr, state.dateStamp.textColor, state.dateStamp.bgEnabled, state.dateStamp.bgColor);
+        var rootA = getGroupRootAnnot(doc, sel[i]);
+        if (seenDates[rootA.name]) continue;
+        seenDates[rootA.name] = true;
+        addCameraDateStampOnRect(
+          doc, rootA.page, rootA.rect, dateStr,
+          state.dateStamp.textColor, state.dateStamp.bgEnabled, state.dateStamp.bgColor,
+          rootA.name
+        );
       }
       return;
     }
@@ -1464,7 +1697,13 @@ var P43 = (function () {
         return;
       }
       for (var j = 0; j < imgs.length; j++) {
-        addCameraDateStampOnRect(doc, pageNum, imgs[j].rect, dateStr, state.dateStamp.textColor, state.dateStamp.bgEnabled, state.dateStamp.bgColor);
+        var fusedOk = trustedUpdateFieldDateStamp(
+          doc, imgs[j], dateStr,
+          state.dateStamp.textColor, state.dateStamp.bgEnabled, state.dateStamp.bgColor
+        );
+        if (!fusedOk) {
+          addCameraDateStampOnRect(doc, pageNum, imgs[j].rect, dateStr, state.dateStamp.textColor, state.dateStamp.bgEnabled, state.dateStamp.bgColor);
+        }
       }
       return;
     }

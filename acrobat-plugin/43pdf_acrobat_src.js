@@ -12,7 +12,7 @@ var P43 = (function () {
     return P43;
   }
 
-  var PLUGIN_VER = "1.0.0";
+  var PLUGIN_VER = "1.1.0";
   var MENU_ROOT = "P43_Root";
 
   /* -------------------- 預設配色表與工具狀態 -------------------- */
@@ -288,6 +288,65 @@ var P43 = (function () {
 
   function makeUniqueId(prefix) {
     return prefix + "_" + (new Date().getTime()) + "_" + Math.floor(Math.random() * 10000);
+  }
+
+  function joinAcroPath(dirPath, fileName) {
+    if (!dirPath) return fileName;
+    return (dirPath.charAt(dirPath.length - 1) === "/") ? (dirPath + fileName) : (dirPath + "/" + fileName);
+  }
+
+  /* 取得註解群組的根節點名稱（讓外框、日期章、圖案文字永遠綁定同一個母物件一起移動縮放） */
+  function getGroupRootName(doc, annot) {
+    var cur = annot;
+    var guard = 0;
+    while (cur && cur.inReplyTo && guard < 10) {
+      var p = null;
+      try { p = doc.getAnnot(cur.page, cur.inReplyTo); } catch (e) {}
+      if (!p) break;
+      cur = p;
+      guard++;
+    }
+    return cur ? cur.name : annot.name;
+  }
+
+  function getGroupRootAnnot(doc, annot) {
+    var cur = annot;
+    var guard = 0;
+    while (cur && cur.inReplyTo && guard < 10) {
+      var p = null;
+      try { p = doc.getAnnot(cur.page, cur.inReplyTo); } catch (e) {}
+      if (!p) break;
+      cur = p;
+      guard++;
+    }
+    return cur || annot;
+  }
+
+  function bindToGroup(annot, parentName) {
+    if (!annot || !parentName || annot.name === parentName) return;
+    try {
+      annot.inReplyTo = parentName;
+      annot.replyType = "Group";
+    } catch (e) {}
+  }
+
+  function findGroupChildByPrefix(doc, pageNum, rootName, prefix) {
+    var annots = doc.getAnnots({ nPage: pageNum });
+    if (!annots) return null;
+    for (var i = 0; i < annots.length; i++) {
+      var a = annots[i];
+      if (a.inReplyTo === rootName && a.name && a.name.indexOf(prefix) === 0) {
+        return a;
+      }
+    }
+    return null;
+  }
+
+  function parseImgFieldMeta(field) {
+    if (!field || !field.userName) return null;
+    var m = String(field.userName).match(/^43PDF_IMG\|id=([^|]+)\|w=([^|]+)\|h=([^|]+)/);
+    if (!m) return null;
+    return { id: m[1], w: parseFloat(m[2]) || 180, h: parseFloat(m[3]) || 135 };
   }
 
   /* ============================================================================
@@ -671,7 +730,7 @@ var P43 = (function () {
       var dia = Math.max(40, Math.min(state.shape.widthPt, state.shape.heightPt));
       var rectIdx = getPageCenterRect(doc, pageNum, dia, dia);
       var nrIdx = normalizeRect(rectIdx);
-      doc.addAnnot({
+      var idxCircle = doc.addAnnot({
         page: pageNum,
         type: "Circle",
         name: makeUniqueId("43PDF_IDX"),
@@ -682,9 +741,9 @@ var P43 = (function () {
         width: state.shape.strokeWidth,
         opacity: opacity
       });
-      // 中線（對齊工程圖索引符號風格）
+      // 中線（對齊工程圖索引符號風格）並自動群組綁定至圓形
       var midY = (nrIdx[1] + nrIdx[3]) / 2;
-      doc.addAnnot({
+      var idxLine = doc.addAnnot({
         page: pageNum,
         type: "Line",
         name: makeUniqueId("43PDF_IDXL"),
@@ -694,8 +753,10 @@ var P43 = (function () {
         width: Math.max(1, state.shape.strokeWidth * 0.8),
         opacity: opacity
       });
+      bindToGroup(idxLine, idxCircle.name);
       if (labelTrim.length > 0) {
-        addCenteredLabelOnRect(doc, pageNum, nrIdx, state.shape.labelText, state.shape.fontSize, state.shape.textColor, true);
+        var idxTxt = addCenteredLabelOnRect(doc, pageNum, nrIdx, state.shape.labelText, state.shape.fontSize, state.shape.textColor, true);
+        bindToGroup(idxTxt, idxCircle.name);
       }
       return;
     }
@@ -705,7 +766,7 @@ var P43 = (function () {
 
     if (kind === "line" || kind === "arrow") {
       var midLineY = (nr[1] + nr[3]) / 2;
-      doc.addAnnot({
+      var lineAnnot = doc.addAnnot({
         page: pageNum,
         type: "Line",
         name: makeUniqueId("43PDF_LINE"),
@@ -718,7 +779,8 @@ var P43 = (function () {
         arrowEnd: (kind === "arrow") ? "OpenArrow" : "None"
       });
       if (labelTrim.length > 0) {
-        addCenteredLabelOnRect(doc, pageNum, [nr[0], midLineY + 4, nr[2], midLineY + 34], state.shape.labelText, state.shape.fontSize, state.shape.textColor, false);
+        var lineTxt = addCenteredLabelOnRect(doc, pageNum, [nr[0], midLineY + 4, nr[2], midLineY + 34], state.shape.labelText, state.shape.fontSize, state.shape.textColor, false);
+        bindToGroup(lineTxt, lineAnnot.name);
       }
       return;
     }
@@ -757,10 +819,11 @@ var P43 = (function () {
       props.borderEffectStyle = "C";
       props.borderEffectIntensity = 2;
     }
-    doc.addAnnot(props);
+    var shpAnnot = doc.addAnnot(props);
 
     if (labelTrim.length > 0) {
-      addCenteredLabelOnRect(doc, pageNum, nr, state.shape.labelText, state.shape.fontSize, state.shape.textColor, false);
+      var shpTxt = addCenteredLabelOnRect(doc, pageNum, nr, state.shape.labelText, state.shape.fontSize, state.shape.textColor, false);
+      bindToGroup(shpTxt, shpAnnot.name);
     }
   }
 
@@ -772,15 +835,16 @@ var P43 = (function () {
       app.alert("請先在頁面上點選一個圖案（矩形、圓形、雲型線等），再執行「圖案內打字」。", 1, 0, "43PDF 工具");
       return;
     }
-    var target = sel[0];
+    var root = getGroupRootAnnot(doc, sel[0]);
     var txt = app.response({
-      cQuestion: "請輸入要置中放進選取圖案內的文字：",
+      cQuestion: "請輸入要置中放進選取圖案內的文字（會自動與圖案群組綁定，拖曳時一起移動）：",
       cTitle: "43PDF 圖案打字",
       cDefault: state.shape.labelText || ""
     });
     if (txt === null || txt === "") return;
     state.shape.labelText = txt;
-    addCenteredLabelOnRect(doc, target.page, target.rect, txt, state.shape.fontSize, state.shape.textColor, false);
+    var txtAnnot = addCenteredLabelOnRect(doc, root.page, root.rect, txt, state.shape.fontSize, state.shape.textColor, false);
+    bindToGroup(txtAnnot, root.name);
   }
 
   function cmdStyleSelectedShape() {
@@ -1041,36 +1105,138 @@ var P43 = (function () {
 
   /* ============================================================================
    * 4. 匯入圖片、圖片加外框、修改圖片外框、圖片裁切整合
+   *    - 匯入圖片時將「照片 + (選配)左下角相機日期章」直接合體進同一張圖片物件，
+   *      外框則直接掛在圖片物件本身，移動／縮放時外框與日期 100% 跟著圖片走！
+   *    - 對既有的 Acrobat 圖章／註解加外框與日期時，自動設為 Acrobat 原生群組
+   *      （inReplyTo + replyType:"Group"），拖曳縮放刪除全部一起動作！
    * ============================================================================ */
-  var trustedImportImage = app.trustedFunction(function (doc, opts) {
+  var trustedImportImage = app.trustedFunction(function (doc, opts, dateStr) {
     app.beginPriv();
+    var tmpDoc = null;
     try {
-      var iconName = makeUniqueId("P43Icon");
-      // 不傳路徑時，Acrobat 會開啟原生檔案選擇視窗（支援 JPG / PNG / BMP / PDF）
-      var rc = doc.importIcon(iconName);
-      if (rc !== 0) {
-        return { ok: false, canceled: (rc === -1), code: rc };
-      }
-      var iconObj = doc.getIcon(iconName);
+      var imgId = String(new Date().getTime()) + "_" + Math.floor(Math.random() * 1000);
       var pageNum = doc.pageNum;
-      var rect = getPageCenterRect(doc, pageNum, opts.targetW, opts.targetH);
+      var rot = doc.getPageRotation(pageNum) % 360;
+      var w = opts.targetW;
+      var h = opts.targetH;
+      var iconName = makeUniqueId("P43Icon");
+      var fusedDate = false;
+      var savedClean = false;
+
+      // 優先透過暫存 1 頁 PDF 合成：保留乾淨原圖檔供日後切換／改日期，並把日期直接融合進圖片內！
+      try {
+        var userRoot = app.getPath("user", "root");
+        var cleanPath = joinAcroPath(userRoot, "_43pdf_img_" + imgId + ".pdf");
+        var stampedPath = joinAcroPath(userRoot, "_43pdf_img_" + imgId + "_d.pdf");
+
+        tmpDoc = app.newDoc(w, h);
+        var rc = tmpDoc.importIcon("src");
+        if (rc !== 0) {
+          tmpDoc.closeDoc(true);
+          tmpDoc = null;
+          return { ok: false, canceled: (rc === -1), code: rc };
+        }
+        var tf = tmpDoc.addField("bg", "button", 0, [0, 0, w, h]);
+        tf.buttonPosition = position.iconOnly;
+        tf.buttonSetIcon(tmpDoc.getIcon("src"));
+        tf.buttonScaleWhen = scaleWhen.always;
+        tf.buttonScaleHow = scaleHow.proportional;
+        tf.fillColor = color.transparent;
+        tf.strokeColor = color.transparent;
+        tf.lineWidth = 0;
+        tmpDoc.flattenPages();
+        tmpDoc.saveAs(cleanPath);
+        savedClean = true;
+
+        var importPath = cleanPath;
+        if (dateStr) {
+          addCameraDateStampOnRect(tmpDoc, 0, [0, 0, w, h], dateStr, "camorg", true, "black");
+          tmpDoc.flattenPages();
+          tmpDoc.saveAs(stampedPath);
+          importPath = stampedPath;
+          fusedDate = true;
+        }
+        tmpDoc.closeDoc(true);
+        tmpDoc = null;
+
+        var rcImp = doc.importIcon(iconName, importPath, 0);
+        if (rcImp !== 0) {
+          throw new Error("importIcon composite failed: " + rcImp);
+        }
+      } catch (compErr) {
+        if (tmpDoc) {
+          try { tmpDoc.closeDoc(true); } catch (eClose) {}
+          tmpDoc = null;
+        }
+        try { console.println("43PDF composite fallback: " + compErr); } catch (eLog) {}
+        var rcFallback = doc.importIcon(iconName);
+        if (rcFallback !== 0) {
+          return { ok: false, canceled: (rcFallback === -1), code: rcFallback };
+        }
+      }
+
+      var iconObj = doc.getIcon(iconName);
+      var rect = getPageCenterRect(doc, pageNum, w, h);
       var fieldName = makeUniqueId("43PDF_IMG");
       var f = doc.addField(fieldName, "button", pageNum, rect);
       f.buttonPosition = position.iconOnly;
       f.buttonSetIcon(iconObj);
       f.buttonScaleWhen = scaleWhen.always;
       f.buttonScaleHow = scaleHow.proportional;
+      f.rotation = rot;
       f.fillColor = color.transparent;
       f.strokeColor = opts.borderEnabled ? findColorRgb(opts.borderColor) : color.transparent;
       f.lineWidth = opts.borderEnabled ? opts.borderWidth : 0;
       f.borderStyle = border.s;
       f.highlight = highlight.n;
       f.display = display.visible;
-      f.userName = "43PDF 匯入圖片";
+      f.userName = savedClean ? ("43PDF_IMG|id=" + imgId + "|w=" + w + "|h=" + h) : "43PDF 匯入圖片";
       state.lastImageFieldName = fieldName;
       state.lastImagePage = pageNum;
-      return { ok: true, fieldName: fieldName, pageNum: pageNum, rect: f.rect };
+      return { ok: true, fieldName: fieldName, pageNum: pageNum, rect: f.rect, fusedDate: fusedDate };
     } finally {
+      if (tmpDoc) {
+        try { tmpDoc.closeDoc(true); } catch (eFin) {}
+      }
+      app.endPriv();
+    }
+  });
+
+  // 事後對已匯入的 43PDF 圖片「加上／更新／移除」內嵌日期章（直接替換圖片圖示，日期永遠跟著圖片走！）
+  var trustedUpdateFieldDateStamp = app.trustedFunction(function (doc, field, dateStr, textColorKey, bgEnabled, bgColorKey) {
+    app.beginPriv();
+    var tmpDoc = null;
+    try {
+      var meta = parseImgFieldMeta(field);
+      if (!meta) return false;
+      var userRoot = app.getPath("user", "root");
+      var cleanPath = joinAcroPath(userRoot, "_43pdf_img_" + meta.id + ".pdf");
+      var targetPath = cleanPath;
+
+      if (dateStr) {
+        var stampedPath = joinAcroPath(userRoot, "_43pdf_img_" + meta.id + "_d.pdf");
+        tmpDoc = app.openDoc({ cPath: cleanPath, bHidden: true });
+        var box = tmpDoc.getPageBox("Crop", 0);
+        addCameraDateStampOnRect(tmpDoc, 0, [box[0], box[3], box[2], box[1]], dateStr, textColorKey, bgEnabled, bgColorKey);
+        tmpDoc.flattenPages();
+        tmpDoc.saveAs(stampedPath);
+        tmpDoc.closeDoc(true);
+        tmpDoc = null;
+        targetPath = stampedPath;
+      }
+
+      var iconName = makeUniqueId("P43IconUpd");
+      var rc = doc.importIcon(iconName, targetPath, 0);
+      if (rc !== 0) return false;
+      field.buttonSetIcon(doc.getIcon(iconName));
+      return true;
+    } catch (err) {
+      try { console.println("43PDF updateFieldDateStamp err: " + err); } catch (e2) {}
+      return false;
+    } finally {
+      if (tmpDoc) {
+        try { tmpDoc.closeDoc(true); } catch (eFin) {}
+      }
       app.endPriv();
     }
   });
@@ -1089,7 +1255,7 @@ var P43 = (function () {
     return list;
   }
 
-  function addCameraDateStampOnRect(doc, pageNum, targetRect, dateStr, textColorKey, bgEnabled, bgColorKey) {
+  function addCameraDateStampOnRect(doc, pageNum, targetRect, dateStr, textColorKey, bgEnabled, bgColorKey, parentRootName) {
     var nr = normalizeRect(targetRect);
     var h = nr[3] - nr[1];
     var w = nr[2] - nr[0];
@@ -1111,7 +1277,15 @@ var P43 = (function () {
       dRect = [nr[0] + pad, nr[1] + pad, nr[0] + pad + boxW, nr[1] + pad + boxH];
     }
 
-    return doc.addAnnot({
+    // 若所屬群組裡已經有舊的 43PDF 日期章，直接原地更新不重複疊加
+    if (parentRootName) {
+      var oldDate = findGroupChildByPrefix(doc, pageNum, parentRootName, "43PDF_DATE_");
+      if (oldDate) {
+        try { oldDate.destroy(); } catch (eDel) {}
+      }
+    }
+
+    var props = {
       page: pageNum,
       type: "FreeText",
       name: makeUniqueId("43PDF_DATE"),
@@ -1131,7 +1305,16 @@ var P43 = (function () {
         fontWeight: 700,
         alignment: "left"
       }]
-    });
+    };
+    if (parentRootName) {
+      props.inReplyTo = parentRootName;
+      props.replyType = "Group";
+    }
+    var created = doc.addAnnot(props);
+    if (parentRootName) {
+      bindToGroup(created, parentRootName);
+    }
+    return created;
   }
 
   function cmdImportImage() {
@@ -1161,7 +1344,7 @@ var P43 = (function () {
         state.image.dateFormat = readPopupKey(r["dtFm"], DATE_FMT_ITEMS, "ad_slash");
       },
       description: {
-        name: "43PDF 匯入圖片（含外框與相機日期章）",
+        name: "43PDF 匯入圖片（外框與日期自動融合跟著圖片走）",
         align_children: "align_fill",
         elements: [
           {
@@ -1183,7 +1366,7 @@ var P43 = (function () {
           },
           {
             type: "cluster",
-            name: "圖片加外框",
+            name: "圖片加外框（外框內建於圖片本身，拖曳縮放自動同步）",
             align_children: "align_fill",
             elements: [
               {
@@ -1201,10 +1384,10 @@ var P43 = (function () {
           },
           {
             type: "cluster",
-            name: "相機日期章（左下角）",
+            name: "相機日期章（融合於照片左下角，跟著照片一起移動縮放）",
             align_children: "align_fill",
             elements: [
-              { type: "check_box", item_id: "dtEn", name: "匯入時順便在照片左下角標上今天日期" },
+              { type: "check_box", item_id: "dtEn", name: "匯入時直接把今天日期融進照片左下角" },
               {
                 type: "view",
                 align_children: "align_row",
@@ -1222,19 +1405,22 @@ var P43 = (function () {
     };
 
     if (app.execDialog(dlg) !== "ok") return;
-    var res = trustedImportImage(doc, state.image);
+    var dStr = state.image.addDateStamp ? formatDateString(state.image.dateFormat, "") : "";
+    var res = trustedImportImage(doc, state.image, dStr);
     if (!res || !res.ok) {
       if (res && !res.canceled) {
         app.alert("匯入圖片失敗（代碼：" + res.code + "）。請確認圖片格式為 JPG / PNG / PDF。", 0, 0, "43PDF 工具");
       }
       return;
     }
-    if (state.image.addDateStamp) {
-      var dStr = formatDateString(state.image.dateFormat, "");
+    if (dStr && !res.fusedDate) {
       addCameraDateStampOnRect(doc, res.pageNum, res.rect, dStr, "camorg", true, "black");
     }
+    // 自動嘗試切換為物件選取工具，讓使用者可直接拖曳縮放圖片
+    safeExecMenuItem(["SelectObjectTool", "Forms:Tool:SelectObject"], null);
     app.alert(
-      "圖片已匯入本頁！\n\n小技巧：\n• 若要移動或縮放匯入的圖片，請開啟 Acrobat 右側「準備表單」或按「編輯 → 選取物件」。\n• 排好版後可點「43PDF 工具 → 平面化圖片與註解」將圖片固定進頁面。",
+      "圖片已匯入本頁！（外框與日期已與圖片合為一體，移動縮放會自動同步）\n\n" +
+      "小技巧：\n• 直接用「選取物件工具」或右側「準備表單」即可拖曳與縮放圖片。\n• 事後隨時可用「43PDF 工具 → 修改外框 / 標日期」調整或移除外框與日期。",
       3, 0, "43PDF 工具"
     );
   }
@@ -1253,7 +1439,7 @@ var P43 = (function () {
     }
 
     var scopeItems = [];
-    if (hasSelAnnot) scopeItems.push({ key: "sel_annot", label: "目前選取的註解／圖章（" + sel.length + " 個）" });
+    if (hasSelAnnot) scopeItems.push({ key: "sel_annot", label: "目前選取的註解／圖章（" + sel.length + " 個，自動群組跟隨）" });
     if (imgs.length > 0) scopeItems.push({ key: "page_imgs", label: "本頁全部 43PDF 匯入圖片（" + imgs.length + " 張）" });
     if (state.lastImageFieldName && doc.getField(state.lastImageFieldName)) {
       scopeItems.push({ key: "last_img", label: "剛剛匯入的最後一張圖片" });
@@ -1276,16 +1462,16 @@ var P43 = (function () {
         state.image.borderWidth = parseNumber(r["bdWd"], 2, 1, 10);
       },
       description: {
-        name: "43PDF 圖片／物件加外框設定",
+        name: "43PDF 圖片／圖章加外框（自動綁定跟隨移動）",
         align_children: "align_fill",
         elements: [
           { type: "static_text", name: "套用對象：" },
-          { type: "popup", item_id: "scp", width: 290 },
+          { type: "popup", item_id: "scp", width: 320 },
           {
             type: "view",
             align_children: "align_row",
             elements: [
-              { type: "check_box", item_id: "bdEn", name: "顯示外框" },
+              { type: "check_box", item_id: "bdEn", name: "顯示外框（取消勾選＝移除外框）" },
               { type: "static_text", name: "框色：" },
               { type: "popup", item_id: "bdCl", width: 88 },
               { type: "static_text", name: "粗細(pt)：" },
@@ -1315,26 +1501,43 @@ var P43 = (function () {
         lf.borderStyle = border.s;
       }
     } else if (dlg.scope === "sel_annot" && hasSelAnnot) {
-      // 對圖章等無法直接設 strokeColor 的註解，自動在同範圍疊上精準外框矩形
+      // 對圖章等註解：建立精準外框矩形並自動「群組」綁定至圖章本體，移動縮放刪除永遠一起動作！
+      var handledRoots = {};
       for (var j = 0; j < sel.length; j++) {
-        var a = sel[j];
-        if (a.type === "Stamp") {
-          if (state.image.borderEnabled) {
-            doc.addAnnot({
-              page: a.page,
+        var root = getGroupRootAnnot(doc, sel[j]);
+        if (handledRoots[root.name]) continue;
+        handledRoots[root.name] = true;
+
+        if (root.type === "Stamp") {
+          var existingFrm = findGroupChildByPrefix(doc, root.page, root.name, "43PDF_FRM_");
+          if (!state.image.borderEnabled) {
+            if (existingFrm) {
+              try { existingFrm.destroy(); } catch (eDel) {}
+            }
+          } else if (existingFrm) {
+            existingFrm.rect = normalizeRect(root.rect);
+            existingFrm.strokeColor = rgb;
+            existingFrm.width = wd;
+            bindToGroup(existingFrm, root.name);
+          } else {
+            var frmAnnot = doc.addAnnot({
+              page: root.page,
               type: "Square",
               name: makeUniqueId("43PDF_FRM"),
               author: "43PDF",
-              rect: normalizeRect(a.rect),
+              rect: normalizeRect(root.rect),
               strokeColor: rgb,
               fillColor: color.transparent,
-              width: wd
+              width: wd,
+              inReplyTo: root.name,
+              replyType: "Group"
             });
+            bindToGroup(frmAnnot, root.name);
           }
         } else {
           try {
-            a.strokeColor = rgb;
-            a.width = wd;
+            root.strokeColor = rgb;
+            root.width = wd;
           } catch (e) {}
         }
       }
@@ -1358,7 +1561,7 @@ var P43 = (function () {
   }
 
   /* ============================================================================
-   * 5. 標日期功能（照片左下角相機日期章 ＋ 報價單獨立日期章）
+   * 5. 標日期功能（照片左下角相機日期章自動跟隨 ＋ 報價單獨立日期章）
    * ============================================================================ */
   function cmdDateStamp() {
     var doc = getActiveDoc();
@@ -1369,8 +1572,9 @@ var P43 = (function () {
 
     var modeItems = [
       { key: "standalone",      label: "在目前頁面新增「獨立日期章」" },
-      { key: "camera_selected", label: "在「目前選取的註解／圖章」左下角標相機日期" + (sel && sel.length ? ("（已選 " + sel.length + " 個）") : "") },
-      { key: "camera_page_img", label: "在「本頁全部 43PDF 匯入圖片」左下角批次標相機日期（" + imgs.length + " 張）" }
+      { key: "camera_selected", label: "在「選取的圖章／註解」左下角標相機日期（自動群組跟隨）" + (sel && sel.length ? ("〔已選 " + sel.length + " 個〕") : "") },
+      { key: "camera_page_img", label: "在「本頁 43PDF 匯入圖片」左下角融合相機日期（跟隨縮放）〔" + imgs.length + " 張〕" },
+      { key: "remove_date",     label: "移除「選取圖章群組」或「本頁 43PDF 圖片」的相機日期章" }
     ];
     var initMode = (sel && sel.length > 0) ? "camera_selected" : (imgs.length > 0 ? "camera_page_img" : "standalone");
 
@@ -1401,11 +1605,11 @@ var P43 = (function () {
         state.dateStamp.borderColor = readPopupKey(r["bdCl"], COLORS, "red");
       },
       description: {
-        name: "43PDF 標日期功能（相機日期章／報價單日期）",
+        name: "43PDF 標日期功能（日期自動跟隨圖片／圖章）",
         align_children: "align_fill",
         elements: [
           { type: "static_text", name: "標註模式：" },
-          { type: "popup", item_id: "dMod", width: 360 },
+          { type: "popup", item_id: "dMod", width: 390 },
           {
             type: "cluster",
             name: "日期內容與格式",
@@ -1465,13 +1669,46 @@ var P43 = (function () {
     if (app.execDialog(dlg) !== "ok") return;
     var dateStr = formatDateString(state.dateStamp.format, state.dateStamp.customDate);
 
+    if (state.dateStamp.mode === "remove_date") {
+      var removedCnt = 0;
+      if (sel && sel.length > 0) {
+        var seenRm = {};
+        for (var r1 = 0; r1 < sel.length; r1++) {
+          var rt = getGroupRootAnnot(doc, sel[r1]);
+          if (seenRm[rt.name]) continue;
+          seenRm[rt.name] = true;
+          var oldD = findGroupChildByPrefix(doc, rt.page, rt.name, "43PDF_DATE_");
+          if (oldD) {
+            try { oldD.destroy(); removedCnt++; } catch (eR) {}
+          }
+        }
+      }
+      if (imgs.length > 0 && removedCnt === 0) {
+        for (var r2 = 0; r2 < imgs.length; r2++) {
+          if (trustedUpdateFieldDateStamp(doc, imgs[r2], "", "camorg", true, "black")) {
+            removedCnt++;
+          }
+        }
+      }
+      app.alert(removedCnt > 0 ? ("已移除 " + removedCnt + " 個相機日期章。") : "找不到可移除的 43PDF 相機日期章。", 3, 0, "43PDF 工具");
+      return;
+    }
+
     if (state.dateStamp.mode === "camera_selected") {
       if (!sel || sel.length === 0) {
         app.alert("目前沒有選取任何註解或圖章，請先點選圖片／圖章再執行。", 1, 0, "43PDF 工具");
         return;
       }
+      var seenDates = {};
       for (var i = 0; i < sel.length; i++) {
-        addCameraDateStampOnRect(doc, sel[i].page, sel[i].rect, dateStr, state.dateStamp.textColor, state.dateStamp.bgEnabled, state.dateStamp.bgColor);
+        var rootA = getGroupRootAnnot(doc, sel[i]);
+        if (seenDates[rootA.name]) continue;
+        seenDates[rootA.name] = true;
+        addCameraDateStampOnRect(
+          doc, rootA.page, rootA.rect, dateStr,
+          state.dateStamp.textColor, state.dateStamp.bgEnabled, state.dateStamp.bgColor,
+          rootA.name
+        );
       }
       return;
     }
@@ -1482,7 +1719,13 @@ var P43 = (function () {
         return;
       }
       for (var j = 0; j < imgs.length; j++) {
-        addCameraDateStampOnRect(doc, pageNum, imgs[j].rect, dateStr, state.dateStamp.textColor, state.dateStamp.bgEnabled, state.dateStamp.bgColor);
+        var fusedOk = trustedUpdateFieldDateStamp(
+          doc, imgs[j], dateStr,
+          state.dateStamp.textColor, state.dateStamp.bgEnabled, state.dateStamp.bgColor
+        );
+        if (!fusedOk) {
+          addCameraDateStampOnRect(doc, pageNum, imgs[j].rect, dateStr, state.dateStamp.textColor, state.dateStamp.bgEnabled, state.dateStamp.bgColor);
+        }
       }
       return;
     }
